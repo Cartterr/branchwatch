@@ -34,14 +34,14 @@ The graph reads like a metro map. `main` runs through the middle in green and ev
 | --- | --- |
 | 🌿 **Live branch graph** | Metro-style lanes, rounded fork and merge curves, PR numbers and states on the branch labels. Commits from the last 24 h glow. |
 | 🔔 **New-branch alerts** | Windows notification, a pulse on the new tip and a `NEW` chip for 24 h. The widget also pops above your windows for about 12 s, without taking focus. |
-| 🖱️ **Hover for details** | **Commits:** title, author, date and time, how long ago, SHA. **`+N` pills:** the commits inside. **Branch labels:** ahead/behind `main` and the PR. |
+| 🖱️ **Hover for details** | **Commits:** title, author with their GitHub profile picture, date and time, how long ago, SHA. **`+N` pills:** the commits inside and who wrote them. **Branch labels:** last commit, ahead/behind `main` and the PR. |
 | 🪟 **Made for the desktop** | Transparent background that stays readable on light and dark wallpapers. Sits behind your windows; press **Ctrl+Alt+W** to bring it to the front. |
 | 🧠 **Readable history** | Long linear runs collapse into `+N` pills (click to expand). Branches that were merged and deleted keep their names, read from the merge commits. Each branch keeps its colour. |
 | 🪶 **Lightweight** | Commits-only clone (a fetch moves a few KB), repaints only when something changes, about 0.2 % of one CPU core when idle. |
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/hover.png" alt="Hover card for a commit: branch name, short SHA, commit title, author, date and time, and how long ago"></td>
+    <td width="50%"><img src="docs/hover.png" alt="Hover card for a commit: branch name, short SHA, commit title, the author with a small round avatar, date and time, and how long ago"></td>
     <td width="50%"><img src="docs/pill.png" alt="Hover card for a +3 pill: the time range, the authors and the three commit titles inside it"></td>
   </tr>
   <tr>
@@ -147,6 +147,7 @@ flowchart LR
 
 - **Data.** A bare, treeless clone (`git clone --bare --filter=tree:0`) holds only commits, so `git log` never needs file contents and a fetch is tiny.
 - **Layout** (`gitgraph.py`, no Qt). Columns follow `git log --date-order`. Each branch owns its first-parent chain, and trunk branches claim theirs first. Branches that were merged and deleted come back from the merge commits (`Merge pull request #12 from owner/branch`, `Merge branch 'x'`). Lanes are handed out newest first around `main`, runs of 3 or more plain commits fold into pills, and colours are chosen so that neighbouring lanes never match.
+- **Avatars.** Each author's GitHub profile picture is looked up once (through `gh`, or the public API without it) and cached in `data/avatars`. Authors whose email isn't on a GitHub account get a coloured initials badge.
 - **Drawing** (`branchwatch.pyw`). Qt for Python (PySide6-Essentials) paints with `QPainter` into a cached image, so hover effects don't recompute the graph. A few Win32 calls (`ctypes`) keep the window on the desktop layer, stop it from taking focus and register the hotkey.
 
 ## ⚡ Performance

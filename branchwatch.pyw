@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import datetime as dt
+import hashlib
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +47,7 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(DATA, "state.json")
 LOG_PATH = os.path.join(DATA, "widget.log")
 PID_PATH = os.path.join(DATA, "widget.pid")
+AVATARS = os.path.join(DATA, "avatars")
 APP_ID = "Branchwatch"
 APP_NAME = "Branchwatch"
 LEGACY_APP_IDS = ("WavesBranchWidget",)   # older autostart entries to clean up
@@ -250,6 +253,70 @@ def fetch_prs(slug: str) -> dict:
     return by_head
 
 
+NOREPLY_RE = re.compile(r"^(?:(\d+)\+)?([^@+]+)@users\.noreply\.github\.com$", re.IGNORECASE)
+
+
+def avatar_key(email: str) -> str:
+    return hashlib.sha1(email.strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def _avatar_url(slug: str, sha: str, email: str) -> str:
+    """The GitHub profile picture of a commit's author ("" if the email is not on a GitHub account)."""
+    m = NOREPLY_RE.match(email.strip())
+    if m:
+        return f"https://avatars.githubusercontent.com/u/{m[1]}?s=64" if m[1] else f"https://github.com/{m[2]}.png?size=64"
+    if not slug:
+        return ""
+    exe = shutil.which("gh") or r"C:\Program Files\GitHub CLI\gh.exe"
+    if os.path.exists(exe):        # works for private repos too
+        out = subprocess.run([exe, "api", f"repos/{slug}/commits/{sha}", "--jq", '.author.avatar_url // ""'],
+                             capture_output=True, timeout=30, creationflags=gg.NO_WINDOW)
+        url = out.stdout.decode("utf-8", "replace").strip() if out.returncode == 0 else ""
+    else:                          # public repos without gh: the unauthenticated API (60 calls/h)
+        req = urllib.request.Request(f"https://api.github.com/repos/{slug}/commits/{sha}",
+                                     headers={"Accept": "application/vnd.github+json", "User-Agent": APP_NAME})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            url = (json.load(r).get("author") or {}).get("avatar_url") or ""
+    return url + ("&" if "?" in url else "?") + "s=64" if url else ""
+
+
+def fetch_avatars(slug: str, commits, limit: int = 20) -> int:
+    """Download each commit author's profile picture once into data/avatars (misses retried daily)."""
+    os.makedirs(AVATARS, exist_ok=True)
+    index_path = os.path.join(AVATARS, "index.json")
+    index = load_json(index_path, {})
+    latest = {}
+    for c in commits:
+        e = c.email.strip().lower()
+        if e and (e not in latest or c.atime > latest[e].atime):
+            latest[e] = c
+    now, got, tried = time.time(), 0, 0
+    for email, c in sorted(latest.items(), key=lambda kv: -kv[1].atime):
+        key = avatar_key(email)
+        entry = index.get(key) or {}
+        if entry.get("ok") or now - entry.get("t", 0) < 86400:
+            continue
+        if tried >= limit:
+            break
+        tried += 1
+        ok = False
+        try:
+            url = _avatar_url(slug, c.sha, email)
+            if url:
+                req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    data = r.read(2_000_000)
+                with open(os.path.join(AVATARS, key + ".img"), "wb") as f:
+                    f.write(data)
+                ok, got = True, got + 1
+        except Exception as e:
+            log(f"avatar for {c.author}: {e}")
+        index[key] = {"ok": ok, "t": now}
+    if tried:
+        save_json(index_path, index)
+    return got
+
+
 class Loader(QObject):
     done = Signal(object, object, str, bool)   # (commits, branches, main) | None, prs | None, error, fetched
 
@@ -286,6 +353,11 @@ class Loader(QObject):
                 prs = fetch_prs(self.cfg["github_slug"])
             except Exception as e:
                 log(f"pr list failed: {e}")
+            if raw:
+                try:
+                    fetch_avatars(self.cfg["github_slug"], raw[0])
+                except Exception as e:
+                    log(f"avatars failed: {e}")
         self.done.emit(raw, prs, err, do_fetch)
 
     def finished(self):
@@ -300,6 +372,7 @@ class Loader(QObject):
 class Card(QWidget):
     W = 356.0
     SH = 12.0
+    AV = 16.0                           # avatar size
 
     def __init__(self):
         super().__init__(None, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint
@@ -313,6 +386,8 @@ class Card(QWidget):
         self.f_text = font(12)
         self.f_hint = font(11)
         self.f_chip = font(10, QFont.Weight.Bold)
+        self.f_avatar = font(6.5, QFont.Weight.DemiBold)
+        self.avatar = None              # callable: email -> QImage | None (set by the widget)
         self.hide_timer = QTimer(self, singleShot=True, interval=130, timeout=self.hide)
 
     def _measure(self):
@@ -329,6 +404,8 @@ class Card(QWidget):
                 rh = min(br.height(), fm.lineSpacing() * 3) + 2
             elif kind == "text":
                 rh = QFontMetricsF(self.f_text).lineSpacing() + 2
+            elif kind == "who":
+                rh = max(QFontMetricsF(self.f_text).lineSpacing() + 2, self.AV + 2)
             elif kind == "list":
                 rh = (QFontMetricsF(self.f_text).lineSpacing() + 1) * len(row[1]) + 2
             elif kind == "hint":
@@ -418,6 +495,16 @@ class Card(QWidget):
                 p.setPen(QColor(row[2]) if len(row) > 2 and row[2] else QColor(220, 224, 233))
                 text = QFontMetricsF(self.f_text).elidedText(row[1], Qt.TextElideMode.ElideRight, inner)
                 p.drawText(QRectF(left, y, inner, rh), int(Qt.AlignmentFlag.AlignVCenter.value), text)
+            elif kind == "who":
+                people, text, color = row[1][:4], row[2], row[3]
+                s, step = self.AV, self.AV - 5
+                for i, (name, email) in enumerate(people):
+                    self.draw_avatar(p, QRectF(left + i * step, y + (rh - s) / 2, s, s), name, email)
+                tx = left + (len(people) - 1) * step + s + 7
+                p.setFont(self.f_text)
+                p.setPen(QColor(color) if color else QColor(220, 224, 233))
+                text = QFontMetricsF(self.f_text).elidedText(text, Qt.TextElideMode.ElideRight, left + inner - tx)
+                p.drawText(QRectF(tx, y, left + inner - tx, rh), int(Qt.AlignmentFlag.AlignVCenter.value), text)
             elif kind == "list":
                 p.setFont(self.f_text)
                 fm = QFontMetricsF(self.f_text)
@@ -436,6 +523,31 @@ class Card(QWidget):
                 p.setPen(FAINT)
                 p.drawText(QRectF(left, y + 7, inner, rh - 7), int(Qt.AlignmentFlag.AlignVCenter.value),
                            QFontMetricsF(self.f_hint).elidedText(row[1], Qt.TextElideMode.ElideRight, inner))
+
+    def draw_avatar(self, p: QPainter, r: QRectF, name: str, email: str):
+        """GitHub profile picture in a circle, or the author's initials when there is none."""
+        img = self.avatar(email) if self.avatar else None
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if img is not None:
+            clip = QPainterPath()
+            clip.addEllipse(r)
+            p.setClipPath(clip)
+            p.drawImage(r, img)
+            p.setClipping(False)
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(PALETTE[sum(map(ord, name)) % len(PALETTE)]))
+            p.drawEllipse(r)
+            parts = name.split()
+            letters = (parts[0][:1] + (parts[-1][:1] if len(parts) > 1 else "")).upper() if parts else "?"
+            p.setPen(INK)
+            p.setFont(self.f_avatar)
+            p.drawText(r, int(Qt.AlignmentFlag.AlignCenter.value), letters)
+        p.setPen(QPen(QColor(17, 20, 28), 1.5))   # ring in the card colour: separates stacked avatars
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(r)
+        p.restore()
 
 
 # ---------------------------------------------------------------- the widget
@@ -511,6 +623,8 @@ class Widget(QWidget):
         self._resizing = False
 
         self.card = Card()
+        self.avatar_imgs: dict = {}      # avatar key -> QImage, or False when there is none (yet)
+        self.card.avatar = self.avatar_image
         self.loader = Loader(cfg)
         self.loader.done.connect(self.on_loaded)
 
@@ -766,6 +880,8 @@ class Widget(QWidget):
         if fetched:
             self.syncing = False
         self.loader.finished()
+        if prs is not None:   # an avatar pass ran with the PR list: look again for missing pictures
+            self.avatar_imgs = {k: v for k, v in self.avatar_imgs.items() if v}
         if prs is not None:
             self.prs = prs
             self.last_pr = time.time()
@@ -1423,6 +1539,21 @@ class Widget(QWidget):
             return f"{seg.name}  (merged{via}, branch deleted)"
         return seg.name
 
+    def avatar_image(self, email: str):
+        key = avatar_key(email)
+        img = self.avatar_imgs.get(key)
+        if img is None:
+            img = False
+            path = os.path.join(AVATARS, key + ".img")
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    q = QImage.fromData(f.read())
+                if not q.isNull():
+                    img = q.scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                                   Qt.TransformationMode.SmoothTransformation)
+            self.avatar_imgs[key] = img
+        return img or None
+
     def card_rows(self, hit):
         g = self.g
         slug = self.cfg["github_slug"]
@@ -1435,7 +1566,7 @@ class Widget(QWidget):
                 name, pr = gg.parse_merge(c.subject)
                 chips.append((f"MERGE #{pr}" if pr else "MERGE", TEXT, QColor(255, 255, 255, 36)))
             rows = [("chips", chips, c.sha[:7]), ("title", c.subject),
-                    ("text", f"{c.author}  ·  {when(c.atime)}", None)]
+                    ("who", [(c.author, c.email)], f"{c.author}  ·  {when(c.atime)}", None)]
             extra = ago(c.atime)
             if abs(c.ctime - c.atime) > 600:
                 extra += f"  ·  committed {when_short(c.ctime)}"
@@ -1455,10 +1586,10 @@ class Widget(QWidget):
             items = [c.subject for c in reversed(cs[-6:])]
             if len(cs) > 6:
                 items.append(f"+ {len(cs) - 6} older")
-            authors = sorted({c.author for c in cs})
+            people = sorted({c.author: c.email for c in cs}.items())
             return [("chips", [(seg.name, INK, color)], f"{len(cs)} commits"),
                     ("text", f"{when_short(cs[0].atime)}  →  {when_short(cs[-1].atime)}", None),
-                    ("text", ", ".join(authors), MUTED),
+                    ("who", people, ", ".join(a for a, _ in people), MUTED),
                     ("list", items),
                     ("hint", "click to expand these commits")], color
         if hit[0] == "label":
@@ -1478,7 +1609,7 @@ class Widget(QWidget):
             rows = [("chips", chips, hit[1][:7]), ("title", name)]
             if c:
                 rows.append(("text", f"last commit {when(c.atime)}  ·  {ago(c.atime)}", None))
-                rows.append(("text", f"{c.author}: {c.subject}", MUTED))
+                rows.append(("who", [(c.author, c.email)], f"{c.author}: {c.subject}", MUTED))
             if b and name != g.main:
                 if b.ahead == 0:
                     rows.append(("text", f"fully merged into {g.main}" + (f"  ·  {b.behind} behind" if b.behind else ""), MUTED))
