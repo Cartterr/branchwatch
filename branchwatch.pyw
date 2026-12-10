@@ -68,6 +68,7 @@ DEFAULT_CONFIG = {
 DEFAULT_STATE = {
     "repo": "",                      # clone URL the known branches and colours belong to
     "x": None, "y": None, "width": 820,
+    "height": None,                  # None = fit the lanes on screen; a number = the height you dragged
     "background": "transparent",     # transparent | glass
     "layer": "desktop",              # desktop | top | normal
     "locked": False,
@@ -123,6 +124,10 @@ HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 SWP_SHOWWINDOW = 0x40
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 0x5741, 0x57, "Ctrl+Alt+W"
+EDGE = 7.0                                   # px along the borders that resize the widget
+CORNER = 16.0                                # px from a corner that resize both ways
+E_L, E_T, E_R, E_B = 1, 2, 4, 8
+MIN_W = 420
 
 
 class WINDOWPOS(ctypes.Structure):
@@ -620,7 +625,10 @@ class Widget(QWidget):
         self.hits: list = []
         self.header_hits: list = []
         self._press = None
-        self._resizing = False
+        self._resize_edges = 0               # E_* flags while dragging a border
+        self._resize_start = None            # (global mouse pos, geometry) at the press
+        self.vshift = None                   # fixed height, lanes taller than it: user scroll (Shift+wheel)
+        self.vshift_max = 0.0
 
         self.card = Card()
         self.avatar_imgs: dict = {}      # avatar key -> QImage, or False when there is none (yet)
@@ -656,7 +664,8 @@ class Widget(QWidget):
         self.tray.setToolTip(f"{APP_NAME} · {self.cfg['title']}")
         self.tray.show()
 
-        self.resize(int(state.get("width") or 820), int(HEADER + 4 + 3 * LANE + AXIS + 8))
+        self.resize(max(MIN_W, int(state.get("width") or 820)),
+                    max(self.min_height(), int(state.get("height") or HEADER + 4 + 3 * LANE + AXIS + 8)))
         self._place()
 
     # ---------------------------------------------------------- window plumbing
@@ -1117,21 +1126,36 @@ class Widget(QWidget):
         lanes = [l for l, spans in self.lane_ext.items() if any(a < x1 and b > x0 for a, b in spans)]
         return min(lanes + [0]), max(lanes + [0])
 
-    def _fit_geometry(self, vmin, vmax):
-        yoff = (self.lane_max - vmax) * LANE
-        height = self.graph_top + (vmax - vmin + 1) * LANE + AXIS + 8
-        return yoff, height
+    def min_height(self) -> int:
+        return int(HEADER + 4 + 2 * LANE + AXIS + 8)
 
-    def fit(self, animate=True, union_with=None):
-        """Size the window to the lanes visible at the scroll target (top edge stays put)."""
+    def _fit_geometry(self, vmin, vmax):
+        need = (vmax - vmin + 1) * LANE
+        yoff = (self.lane_max - vmax) * LANE
+        fixed = self.state.get("height")
+        self.vshift_max = 0.0
+        if not fixed:                         # auto: the window grows and shrinks with the lanes
+            return yoff, self.graph_top + need + AXIS + 8
+        avail = fixed - self.graph_top - AXIS - 8
+        if need <= avail:                     # room to spare: centre the lanes
+            return yoff - (avail - need) / 2, float(fixed)
+        self.vshift_max = need - avail        # too tall: main stays in view, Shift+wheel scrolls
+        default = vmax * LANE + LANE / 2 - avail / 2
+        shift = self.vshift if self.vshift is not None else default
+        return yoff + max(0.0, min(self.vshift_max, shift)), float(fixed)
+
+    def fit(self, animate=True, union_with=None, force=False):
+        """Fit to the lanes visible at the scroll target: resize (auto height) or re-centre (fixed height)."""
         if not self.g:
             return
         target = self.scroll_anim.endValue() if self.scroll_anim.state() == QVariantAnimation.State.Running else self.scroll
         vmin, vmax = self.visible_lanes(float(target))
         if union_with:
             vmin, vmax = min(vmin, union_with[0]), max(vmax, union_with[1])
-        if (vmin, vmax) == (getattr(self, "vmin", None), getattr(self, "vmax", None)):
+        if not force and (vmin, vmax) == (getattr(self, "vmin", None), getattr(self, "vmax", None)):
             return
+        if (vmin, vmax) != (getattr(self, "vmin", None), getattr(self, "vmax", None)):
+            self.vshift = None
         self.vmin, self.vmax = vmin, vmax
         yoff, height = self._fit_geometry(vmin, vmax)
         self.fit_anim.stop()
@@ -1441,6 +1465,13 @@ class Widget(QWidget):
             p.setPen(QPen(QColor(255, 255, 255, int(40 * max(a, 0.3))), 1))
             p.setBrush(QColor(12, 15, 22, int(255 * a)))
             p.drawRoundedRect(r, 14, 14)
+        elif not self.state["locked"]:
+            # fully transparent pixels let the mouse through: an invisible strip keeps the borders grabbable
+            ring = QPainterPath()
+            ring.addRoundedRect(QRectF(self.rect()), 14, 14)
+            inner = QPainterPath()
+            inner.addRoundedRect(QRectF(self.rect()).adjusted(EDGE, EDGE, -EDGE, -EDGE), 8, 8)
+            p.fillPath(ring.subtracted(inner), QColor(0, 0, 0, 2))
         self.paint_header(p)
         if self.layer_dirty or self.layer is None or self.layer.size() != self.size() * self.devicePixelRatioF():
             self.render_layer()
@@ -1477,12 +1508,13 @@ class Widget(QWidget):
             p.setClipping(False)
             p.translate(self.scroll, self.yoff)
 
-        if self.reveal > 0.05 and not self.state["locked"]:  # resize grip
+        if self.reveal > 0.05 and not self.state["locked"]:  # resize grips: right and bottom edges
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 255, 255, int(110 * self.reveal)))
-            x = self.width() - 5
-            for dy in (-8, 0, 8):
-                p.drawEllipse(QPointF(x, self.height() / 2 + dy), 1.4, 1.4)
+            x, y = self.width() - 5, self.height() - 5
+            for d in (-8, 0, 8):
+                p.drawEllipse(QPointF(x, self.height() / 2 + d), 1.4, 1.4)
+                p.drawEllipse(QPointF(self.width() / 2 + d, y), 1.4, 1.4)
 
     def _node_pt(self, sha):
         if sha in self.g.commits and self.g.commits[sha].x >= 0:
@@ -1661,15 +1693,55 @@ class Widget(QWidget):
             self.card.hide_soon()
         self.update()
 
-    def _near_right_edge(self, pos) -> bool:
-        return not self.state["locked"] and pos.x() >= self.width() - 7
+    def edges_at(self, pos) -> int:
+        """Which borders (E_* flags) the point is on; corners give two."""
+        if self.state["locked"]:
+            return 0
+        x, y, w, h = pos.x(), pos.y(), self.width(), self.height()
+        e = (E_L if x <= EDGE else E_R if x >= w - EDGE else 0) | (E_T if y <= EDGE else E_B if y >= h - EDGE else 0)
+        if e in (E_L, E_R) and (y <= CORNER or y >= h - CORNER):
+            e |= E_T if y <= CORNER else E_B
+        elif e in (E_T, E_B) and (x <= CORNER or x >= w - CORNER):
+            e |= E_L if x <= CORNER else E_R
+        return e
+
+    @staticmethod
+    def edge_cursor(e: int):
+        if e in (E_L | E_T, E_R | E_B):
+            return Qt.CursorShape.SizeFDiagCursor
+        if e in (E_R | E_T, E_L | E_B):
+            return Qt.CursorShape.SizeBDiagCursor
+        return Qt.CursorShape.SizeHorCursor if e & (E_L | E_R) else Qt.CursorShape.SizeVerCursor
+
+    def _drag_resize(self, gpos):
+        start, geo = self._resize_start
+        dx, dy = gpos.x() - start.x(), gpos.y() - start.y()
+        l, t = float(geo.left()), float(geo.top())
+        r, b = l + geo.width(), t + geo.height()
+        e, min_h = self._resize_edges, self.min_height()
+        if e & E_L:
+            l = min(l + dx, r - MIN_W)
+        if e & E_R:
+            r = max(r + dx, l + MIN_W)
+        if e & E_T:
+            t = min(t + dy, b - min_h)
+        if e & E_B:
+            b = max(b + dy, t + min_h)
+        if e & (E_T | E_B):
+            self.state["height"] = int(round(b - t))
+        self.setGeometry(int(round(l)), int(round(t)), int(round(r - l)), int(round(b - t)))
+        if e & (E_T | E_B):
+            self.fit(False, force=True)
+
+    def set_auto_height(self, auto: bool):
+        self.state["height"] = None if auto else self.height()
+        self._save()
+        self.fit(True, force=True)
 
     def mouseMoveEvent(self, e):
         pos = e.position()
-        if self._resizing:
-            geo = self.screen().availableGeometry()
-            w = max(420, min(int(pos.x()) + 2, geo.right() - self.x()))
-            self.resize(w, self.height())
+        if self._resize_edges:
+            self._drag_resize(e.globalPosition())
             return
         if self._press is not None and e.buttons() & Qt.MouseButton.LeftButton:
             if (pos - self._press[0]).manhattanLength() > 5 and not self.state["locked"]:
@@ -1679,8 +1751,9 @@ class Widget(QWidget):
                 self.windowHandle().startSystemMove()
             return
         hit = self.hit_test(pos)
-        if self._near_right_edge(pos):
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        edges = self.edges_at(pos)
+        if edges:
+            self.setCursor(self.edge_cursor(edges))
         elif hit and hit[0] in ("commit", "pill", "label", "title", "status", "newchip"):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
@@ -1689,18 +1762,23 @@ class Widget(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
-            if self._near_right_edge(e.position()):
-                self._resizing = True
+            edges = self.edges_at(e.position())
+            if edges:
+                self._resize_edges = edges
+                self._resize_start = (e.globalPosition(), self.geometry())
+                self.set_hover(None)
+                self.card.hide()
                 return
             self._press = (e.position(), self.hit_test(e.position()))
         self.idle_return.start()
 
     def mouseReleaseEvent(self, e):
-        if self._resizing:
-            self._resizing = False
+        if self._resize_edges:
+            self._resize_edges = 0
             self.state["width"] = self.width()
-            self._save()
-            self.fit(True)
+            self.state["x"], self.state["y"] = self.x(), self.y()
+            self._save()                      # kept in data/state.json: same size after a reboot
+            self.fit(True, force=True)
             return
         if e.button() == Qt.MouseButton.LeftButton and self._press is not None:
             hit = self._press[1]
@@ -1709,6 +1787,9 @@ class Widget(QWidget):
                 self.click(hit, e.modifiers())
 
     def mouseDoubleClickEvent(self, e):
+        if self.edges_at(e.position()) & (E_T | E_B):   # double-click the top/bottom border: auto height again
+            self.set_auto_height(True)
+            return
         if not self.hit_test(e.position()):
             self.scroll_to(self.max_scroll)
 
@@ -1750,6 +1831,11 @@ class Widget(QWidget):
             return
         self.card.hide()
         self.set_hover(None)
+        if e.modifiers() & Qt.KeyboardModifier.ShiftModifier and self.vshift_max > 0:
+            cur = self.yoff - (self.lane_max - self.vmax) * LANE
+            self.vshift = max(0.0, min(self.vshift_max, cur - delta / 120 * LANE))
+            self.fit(False, force=True)
+            return
         base = self.scroll_anim.endValue() if self.scroll_anim.state() == QVariantAnimation.State.Running else self.scroll
         self.scroll_to(float(base) - delta / 120 * COL * 3)
 
@@ -1889,6 +1975,8 @@ class Widget(QWidget):
                           ("normal", "Normal window")):
             self._check(lay, text, self.state["layer"] == key, lambda k=key: self.set_layer(k))
         self._check(m, "Lock position and size", self.state["locked"], lambda: self._toggle("locked"))
+        self._check(m, "Fit height to the branches", not self.state.get("height"),
+                    lambda: self.set_auto_height(bool(self.state.get("height"))))
         m.addSeparator()
         self._check(m, "Notify on new branches", self.state["notify_branches"], lambda: self._toggle("notify_branches"))
         self._check(m, "Pop up when a branch appears", self.state["peek_on_new"], lambda: self._toggle("peek_on_new"))

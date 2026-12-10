@@ -98,11 +98,14 @@ gh auth setup-git
 | **Click** a `+N` pill | Expands the commits inside it |
 | **Mouse wheel** | Scrolls back in time; it slides back to the newest commits after 90 s |
 | **Double-click** empty space | Jumps to the newest commits |
-| **Drag** / drag the **right edge** | Moves / resizes the widget (position and size are saved) |
+| **Drag** the widget | Moves it |
+| **Drag any edge or corner** | Resizes it, wider or taller; the size and position survive restarts and reboots |
+| **Shift + wheel** | Scrolls up and down when you made the widget shorter than its branches |
+| **Double-click** the top or bottom edge | Goes back to fitting the height to the branches on screen |
 | **Ctrl + Alt + W**, or click the tray icon | Brings the widget to the front for a few seconds |
 | **Right-click** | Copy SHA, title or branch name, and all the options below |
 
-**Options** (right-click or tray menu): transparent or dark glass background · window layer (on the desktop, always on top, or a normal window) · lock position · notifications for new branches and for new commits · pop up on new branches · start with Windows · change repository.
+**Options** (right-click or tray menu): transparent or dark glass background · window layer (on the desktop, always on top, or a normal window) · lock position and size · fit the height to the branches · notifications for new branches and for new commits · pop up on new branches · start with Windows · change repository.
 
 ## ⚙️ Configuration
 
@@ -120,7 +123,7 @@ Settings live in `config.json` next to the script (created on first start, see [
 | `return_to_newest_seconds` | `90` | When to slide back after you scroll into the past |
 | `trunk_branches` | `main, master, develop, trunk, release/*` | Long-lived branches (glob patterns) that keep their commits ahead of feature branches |
 
-Window position, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
+Window position and size, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
 
 ### Command line
 
