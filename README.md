@@ -30,7 +30,7 @@ The graph reads like a metro map. `main` runs through the middle in green and ev
 
 ## ✨ Features
 
-|     |     |
+| Feature | What you get |
 | --- | --- |
 | 🌿 **Live branch graph** | Metro-style lanes, rounded fork and merge curves, PR numbers and states on the branch labels. Commits from the last 24 h glow. |
 | 🔔 **New-branch alerts** | Windows notification, a pulse on the new tip and a `NEW` chip for 24 h. The widget also pops above your windows for about 12 s, without taking focus. |
@@ -125,11 +125,15 @@ Window position, options, known branches and branch colours are kept in `data/st
 ### Command line
 
 ```powershell
-.venv\Scripts\pythonw.exe branchwatch.pyw --repo owner/name   # follow another repo (also works while it runs)
-.venv\Scripts\pythonw.exe branchwatch.pyw peek                # bring it to the front
-.venv\Scripts\pythonw.exe branchwatch.pyw refresh             # fetch right now
-.venv\Scripts\pythonw.exe branchwatch.pyw quit
+.venv\Scripts\pythonw.exe branchwatch.pyw --repo owner/name
 ```
+
+| Argument | What it does |
+| --- | --- |
+| `--repo owner/name` | Follow another repository (also works while the widget is running) |
+| `peek` | Bring the widget to the front for a few seconds |
+| `refresh` | Fetch right now |
+| `quit` | Close the widget |
 
 Running `Start-Branchwatch.cmd` again while the widget is open just brings it to the front: only one copy ever runs.
 
@@ -137,12 +141,11 @@ Running `Start-Branchwatch.cmd` again while the widget is open just brings it to
 
 ```mermaid
 flowchart LR
-    GH[("GitHub")] -- "git fetch, every 60 s<br/>commits only, a few KB" --> R["data/repo.git<br/>bare clone, --filter=tree:0"]
-    GH -. "gh pr list, every 5 min" .-> P["PR states"]
-    R --> L["gitgraph.py<br/>lanes, pills, colours"]
+    GH[("GitHub")] -- "git fetch<br/>every 60 s" --> R["data/repo.git<br/>commits only"]
+    GH -. "gh pr list<br/>every 5 min" .-> P["PRs and<br/>avatars"]
+    R --> L["gitgraph.py<br/>layout"]
     P --> L
-    L --> W["branchwatch.pyw<br/>QPainter on a layered window"]
-    W --> N["tray, notifications,<br/>Ctrl+Alt+W"]
+    L --> W["branchwatch.pyw<br/>widget, tray, alerts"]
 ```
 
 - **Data.** A bare, treeless clone (`git clone --bare --filter=tree:0`) holds only commits, so `git log` never needs file contents and a fetch is tiny.
@@ -154,7 +157,7 @@ flowchart LR
 
 Measured on a laptop following a real repo with 220 commits and 18 branches:
 
-| | |
+| Measure | Result |
 | --- | --- |
 | CPU when idle | **0.17 %** of one core (75 s sample, including one fetch) |
 | Memory | **50 MB** private, about 100 MB working set |
