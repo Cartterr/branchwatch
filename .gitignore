@@ -1,0 +1,9 @@
+# local environment
+.venv/
+__pycache__/
+*.pyc
+
+# your settings, the repo clone, state and logs
+config.json
+data/
+*.log

@@ -1,0 +1,11 @@
+{
+  "repo": "owner/name",
+  "title": "",
+  "poll_seconds": 60,
+  "pr_poll_seconds": 300,
+  "max_commits": 600,
+  "new_badge_hours": 24,
+  "recent_glow_hours": 24,
+  "return_to_newest_seconds": 90,
+  "trunk_branches": ["main", "master", "develop", "trunk", "release/*"]
+}
