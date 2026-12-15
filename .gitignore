@@ -6,4 +6,5 @@ __pycache__/
 # your settings, the repo clone, state and logs
 config.json
 data/
+instances/
 *.log

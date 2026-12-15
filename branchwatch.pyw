@@ -41,14 +41,27 @@ from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetricsF, QGuiA
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget  # noqa: E402
 
-DATA = os.path.join(HERE, "data")
+def _arg_instance() -> str:
+    """`--instance NAME`: another widget beside the first one, with its own repo, config, state, hotkey
+    and autostart entry (kept in instances/NAME). Without it the widget uses config.json and data/."""
+    a = sys.argv[1:]
+    for i, x in enumerate(a):
+        if x == "--instance" and i + 1 < len(a):
+            return re.sub(r"[^\w-]", "", a[i + 1])
+        if x.startswith("--instance="):
+            return re.sub(r"[^\w-]", "", x.split("=", 1)[1])
+    return ""
+
+
+INSTANCE = _arg_instance()
+DATA = os.path.join(HERE, "instances", INSTANCE) if INSTANCE else os.path.join(HERE, "data")
 REPO = os.path.join(DATA, "repo.git")
-CONFIG_PATH = os.path.join(HERE, "config.json")
+CONFIG_PATH = os.path.join(DATA, "config.json") if INSTANCE else os.path.join(HERE, "config.json")
 STATE_PATH = os.path.join(DATA, "state.json")
 LOG_PATH = os.path.join(DATA, "widget.log")
 PID_PATH = os.path.join(DATA, "widget.pid")
 AVATARS = os.path.join(DATA, "avatars")
-APP_ID = "Branchwatch"
+APP_ID = f"Branchwatch-{INSTANCE}" if INSTANCE else "Branchwatch"
 APP_NAME = "Branchwatch"
 LEGACY_APP_IDS = ("WavesBranchWidget",)   # older autostart entries to clean up
 
@@ -64,6 +77,7 @@ DEFAULT_CONFIG = {
     "recent_glow_hours": 24,
     "return_to_newest_seconds": 90,
     "trunk_branches": ["main", "master", "develop", "trunk", "release/*"],
+    "hotkey": "W",                   # Ctrl+Alt+<letter or digit> brings it to the front; one per instance
 }
 DEFAULT_STATE = {
     "repo": "",                      # clone URL the known branches and colours belong to
@@ -121,6 +135,7 @@ HWND_BOTTOM = 1
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x1, 0x2, 0x4, 0x10
 WM_WINDOWPOSCHANGING, WM_MOUSEACTIVATE, MA_NOACTIVATE, WM_HOTKEY = 0x0046, 0x0021, 3, 0x0312
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+GWL_EXSTYLE, WS_EX_TOPMOST = -20, 0x8
 SWP_SHOWWINDOW = 0x40
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 0x5741, 0x57, "Ctrl+Alt+W"
@@ -705,8 +720,17 @@ class Widget(QWidget):
         if self.state["layer"] == "top":
             return
         self._peeking = True
-        user32.SetWindowPos(int(self.winId()), HWND_TOPMOST, 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        hwnd = int(self.winId())
+        # While owned by the desktop (Progman) Windows often ignores HWND_TOPMOST although SetWindowPos
+        # succeeds, so drop the owner for the peek (_end_peek -> apply_layer gives it back) and check.
+        user32.SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0)
+        for _ in range(3):
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            if user32.GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST:
+                break
+        else:
+            log("peek: Windows kept the widget below the other windows")
         self.peek_timer.start(int(seconds * 1000))
 
     def _end_peek(self):
@@ -2009,10 +2033,17 @@ class Widget(QWidget):
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
+def set_hotkey(cfg: dict) -> None:
+    global HOTKEY_VK, HOTKEY_TEXT
+    key = str(cfg.get("hotkey") or "W").strip().upper()[:1]
+    if key.isascii() and key.isalnum():
+        HOTKEY_VK, HOTKEY_TEXT = ord(key), f"Ctrl+Alt+{key}"
+
+
 def set_autostart(on: bool):
     import winreg
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    cmd = f'"{pyw}" "{os.path.abspath(__file__)}"'
+    cmd = f'"{pyw}" "{os.path.abspath(__file__)}"' + (f" --instance {INSTANCE}" if INSTANCE else "")
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
             for old in LEGACY_APP_IDS:
@@ -2060,7 +2091,13 @@ def ask_repo(current: str = "") -> str:
 
 def main():
     os.makedirs(DATA, exist_ok=True)
-    args = sys.argv[1:]
+    args, rest = [], sys.argv[1:]
+    while rest:                                  # --instance was read at import time
+        x = rest.pop(0)
+        if x == "--instance":
+            rest = rest[1:]
+        elif not x.startswith("--instance="):
+            args.append(x)
     if len(args) >= 2 and args[0] == "--repo":   # set the repo, then start (or tell the running copy)
         set_repo(args[1])
         args = args[2:]
@@ -2069,7 +2106,13 @@ def main():
         restart = False
     cmd = args[0] if args else ""
     mutex = kernel32.CreateMutexW(None, False, f"Local\\{APP_ID}")
-    if kernel32.GetLastError() == 183 or cmd in ("peek", "refresh", "quit", "selftest"):
+    running = kernel32.GetLastError() == 183
+    if cmd == "ensure":
+        # used by the logon task: start it unless it already runs or "Start with Windows" is off
+        if running or not load_json(STATE_PATH, DEFAULT_STATE)["autostart"]:
+            return
+        cmd = ""
+    if running or cmd in ("peek", "refresh", "quit", "selftest"):
         # already running (or a command for the running one): pass it on, never start a second copy
         ok = send_command("reload" if restart else (cmd or "peek"))
         if cmd or restart:
@@ -2099,6 +2142,7 @@ def main():
         set_repo(spec)
         cfg = load_json(CONFIG_PATH, DEFAULT_CONFIG)
         resolve_repo(cfg)
+    set_hotkey(cfg)
     state = load_json(STATE_PATH, DEFAULT_STATE)
     if state["repo"] and state["repo"] != cfg["repo_url"]:
         state.update(known={}, colors={})   # another repo: its branches are not "new"

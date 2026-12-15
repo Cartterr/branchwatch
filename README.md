@@ -122,8 +122,19 @@ Settings live in `config.json` next to the script (created on first start, see [
 | `recent_glow_hours` | `24` | Commits newer than this glow |
 | `return_to_newest_seconds` | `90` | When to slide back after you scroll into the past |
 | `trunk_branches` | `main, master, develop, trunk, release/*` | Long-lived branches (glob patterns) that keep their commits ahead of feature branches |
+| `hotkey` | `W` | Letter or digit for the Ctrl+Alt hotkey that brings the widget to the front |
 
 Window position and size, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
+
+### More than one repository
+
+Each extra widget is an instance with its own folder `instances/NAME/` (`config.json`, `state.json`, clone and log), its own hotkey and its own "Start with Windows" entry:
+
+```powershell
+.venv\Scripts\pythonw.exe branchwatch.pyw --instance second --repo owner/other
+```
+
+Give it a free hotkey letter in `instances/second/config.json`. Every command below also takes `--instance NAME`.
 
 ### Command line
 
@@ -137,8 +148,10 @@ Window position and size, options, known branches and branch colours are kept in
 | `peek` | Bring the widget to the front for a few seconds |
 | `refresh` | Fetch right now |
 | `quit` | Close the widget |
+| `ensure` | Start it unless it already runs or "Start with Windows" is off (for a logon task) |
+| `--instance NAME` | Act on that instance instead of the first widget |
 
-Running `Start-Branchwatch.cmd` again while the widget is open just brings it to the front: only one copy ever runs.
+Running `Start-Branchwatch.cmd` again while the widget is open just brings it to the front: only one copy of each instance ever runs.
 
 ## 🔍 How it works
 
