@@ -105,7 +105,7 @@ gh auth setup-git
 | **Ctrl + Alt + W**, or click the tray icon | Brings the widget to the front for a few seconds |
 | **Right-click** | Copy SHA, title or branch name, and all the options below |
 
-**Options** (right-click or tray menu): transparent or dark glass background · window layer (on the desktop, always on top, or a normal window) · lock position and size · fit the height to the branches · notifications for new branches and for new commits · pop up on new branches · start with Windows · change repository.
+**Options** (right-click or tray menu): transparent, dark glass or frosted glass background · window layer (on the desktop, always on top, or a normal window) · lock position and size · fit the height to the branches · notifications for new branches and for new commits · pop up on new branches · start with Windows · change repository.
 
 ## ⚙️ Configuration
 
@@ -125,6 +125,12 @@ Settings live in `config.json` next to the script (created on first start, see [
 | `hotkey` | `W` | Letter or digit for the Ctrl+Alt hotkey that brings the widget to the front |
 
 Window position and size, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
+
+**Frosted glass.** Background → "Frosted glass (blurred desktop)" puts the wallpaper behind the widget under a
+light blur, with a soft tint that deepens under the mouse, fine grain and a faint light along the top edge. The
+blur comes from the desktop itself (wallpaper and icons, rendered without any windows), grabbed again when the
+wallpaper or the monitors change and every 3 minutes; it costs about 0.1 s each time the desktop really changed.
+`blur_px` in `state.json` sets the strength (default 10).
 
 **Several monitors.** The widget remembers where you dragged it for each set of connected monitors, by monitor
 (maker, model and serial, so it doesn't matter that Windows renumbers `DISPLAYn`). A second screen that shows up a

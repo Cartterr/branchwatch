@@ -35,11 +35,12 @@ import gitgraph as gg  # noqa: E402
 
 from PySide6.QtCore import (QEasingCurve, QObject, QPointF, QRect, QRectF, Qt, QTimer,  # noqa: E402
                             QVariantAnimation, Signal)
-from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication,  # noqa: E402
+from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication,  # noqa: E402
                            QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
                            QRadialGradient)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket  # noqa: E402
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget  # noqa: E402
+from PySide6.QtWidgets import (QApplication, QGraphicsBlurEffect, QGraphicsScene, QMenu,  # noqa: E402
+                               QSystemTrayIcon, QWidget)
 
 def _arg_instance() -> str:
     """`--instance NAME`: another widget beside the first one, with its own repo, config, state, hotkey
@@ -84,7 +85,8 @@ DEFAULT_STATE = {
     "x": None, "y": None, "width": 820,  # where you last dragged it (any monitor setup)
     "height": None,                  # None = fit the lanes on screen; a number = the height you dragged
     "placements": {},                # monitor setup -> {"screen", "dx", "dy"}: your spot on that set of monitors
-    "background": "transparent",     # transparent | glass
+    "background": "transparent",     # transparent | glass | frosted
+    "blur_px": 10,                   # frosted: how much the desktop behind it is blurred (screen pixels)
     "layer": "desktop",              # desktop | top | normal
     "locked": False,
     "autostart": True,
@@ -139,6 +141,23 @@ HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 GWL_EXSTYLE, WS_EX_TOPMOST = -20, 0x8
 SWP_SHOWWINDOW = 0x40
 WM_EXITSIZEMOVE = 0x0232                     # the end of a drag (startSystemMove) or a keyboard move
+WM_SETTINGCHANGE, SPI_SETDESKWALLPAPER = 0x001A, 0x0014
+PW_RENDERFULLCONTENT = 0x2
+gdi32 = ctypes.windll.gdi32
+user32.GetDC.restype = wt.HDC
+user32.GetDC.argtypes = [wt.HWND]
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+user32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+gdi32.CreateCompatibleDC.restype = wt.HDC
+gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+gdi32.CreateCompatibleBitmap.restype = wt.HBITMAP
+gdi32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wt.HDC]
+gdi32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 0x5741, 0x57, "Ctrl+Alt+W"
 EDGE = 7.0                                   # px along the borders that resize the widget
@@ -616,6 +635,134 @@ def edge_path(x1, y1, x2, y2, turn_at_start: bool) -> QPainterPath:
     return p
 
 
+# ---------------------------------------------------------------- frosted backdrop
+
+class BIH(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+                ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
+
+
+def window_rect(hwnd) -> QRect:
+    """A window's rectangle in physical screen pixels."""
+    r = wt.RECT()
+    user32.GetWindowRect(hwnd, ctypes.byref(r))
+    return QRect(r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def grab_desktop():
+    """The desktop as it looks without any window on it (wallpaper and icons) for every monitor, and its
+    top-left in physical pixels. PrintWindow on Progman renders it from DWM: no flicker, ~70 ms for 2 screens."""
+    progman = user32.FindWindowW("Progman", None)
+    if not progman:
+        return None
+    rect = window_rect(progman)
+    w, h = rect.width(), rect.height()
+    if w <= 0 or h <= 0:
+        return None
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bmp = gdi32.CreateCompatibleBitmap(sdc, w, h)
+    old = gdi32.SelectObject(mdc, bmp)
+    try:
+        if not user32.PrintWindow(progman, mdc, PW_RENDERFULLCONTENT):
+            return None
+        bi = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)   # top-down 32-bit
+        buf = ctypes.create_string_buffer(w * h * 4)
+        if gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0) != h:
+            return None
+        return QImage(buf.raw, w, h, w * 4, QImage.Format.Format_RGB32).copy(), rect.topLeft()
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def blur_image(img: QImage, radius: float) -> QImage:
+    """Gaussian-like blur (Qt's QGraphicsBlurEffect). The edges are extended first so they don't go dark."""
+    pad = int(radius * 2) + 2
+    w, h = img.width(), img.height()
+    src = QImage(w + 2 * pad, h + 2 * pad, QImage.Format.Format_RGB32)
+    p = QPainter(src)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    p.drawImage(QRectF(src.rect()), img)          # a stretched copy fills the margin with the edge colours
+    p.drawImage(pad, pad, img)
+    p.end()
+    scene = QGraphicsScene()
+    item = scene.addPixmap(QPixmap.fromImage(src))
+    fx = QGraphicsBlurEffect()
+    fx.setBlurRadius(radius)
+    fx.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
+    item.setGraphicsEffect(fx)
+    out = QImage(w, h, QImage.Format.Format_RGB32)
+    out.fill(0)
+    p = QPainter(out)
+    scene.render(p, QRectF(0, 0, w, h), QRectF(pad, pad, w, h), Qt.AspectRatioMode.IgnoreAspectRatio)
+    p.end()
+    return out
+
+
+class Backdrop:
+    """A blurred copy of the desktop behind the widget, for the frosted glass background. On the desktop
+    layer only the wallpaper and the icons are ever behind the widget, so this is exactly what it covers."""
+    SCALE = 0.5                          # blurred at half resolution: 4x faster and looks the same
+
+    def __init__(self):
+        self.img = None                  # QImage of every monitor, blurred, at SCALE
+        self.origin = None               # physical position of its top-left pixel
+        self.sig = None                  # (thumbnail hash, blur) of the last grab: skip the blur when equal
+
+    def refresh(self, blur_px: float) -> bool:
+        """Grab the desktop again; blur it if it changed. True when the image is new."""
+        got = grab_desktop()
+        if got is None:
+            return False
+        img, origin = got
+        thumb = img.scaled(48, 32, Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_RGB32)
+        data = bytes(thumb.constBits())
+        if sum(data) < len(data) * 3:   # (nearly) black: locked screen or monitors asleep, keep the old one
+            return False
+        sig = (hashlib.md5(data).hexdigest(), blur_px, origin.x(), origin.y(), img.width(), img.height())
+        if sig == self.sig and self.img is not None:
+            return False
+        s = self.SCALE
+        canvas = QImage(max(1, round(img.width() * s)), max(1, round(img.height() * s)), QImage.Format.Format_RGB32)
+        canvas.fill(0)
+        p = QPainter(canvas)
+        for scr in QGuiApplication.screens():      # one monitor at a time: no blur across their seams
+            g, dpr = scr.geometry(), scr.devicePixelRatio()
+            phys = QRect(g.x(), g.y(), round(g.width() * dpr), round(g.height() * dpr))
+            part = img.copy(phys.translated(-origin.x(), -origin.y()))
+            if part.isNull() or part.width() < 4 or part.height() < 4:
+                continue
+            small = part.scaled(max(1, round(part.width() * s)), max(1, round(part.height() * s)),
+                                Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            p.drawImage(round((phys.x() - origin.x()) * s), round((phys.y() - origin.y()) * s),
+                        blur_image(small, blur_px * s))
+        p.end()
+        self.img, self.origin, self.sig = canvas, origin, sig
+        return True
+
+    def source(self, win: QRect) -> QRectF | None:
+        """Where a window (physical rect) sits in the blurred image."""
+        if self.img is None:
+            return None
+        s = self.SCALE
+        return QRectF((win.x() - self.origin.x()) * s, (win.y() - self.origin.y()) * s, win.width() * s,
+                      win.height() * s)
+
+
+def noise_tile(size: int = 96) -> QImage:
+    """Fine grain, like Windows' acrylic: it keeps the blur from looking like a flat smudge."""
+    import random
+    rnd = random.Random(7)
+    data = bytes(rnd.randint(96, 160) for _ in range(size * size))
+    return QImage(data, size, size, size, QImage.Format.Format_Grayscale8).copy()
+
+
 class Widget(QWidget):
     def __init__(self, cfg, state):
         super().__init__(None)
@@ -690,7 +837,15 @@ class Widget(QWidget):
         # Monitors come and go (a second screen shows up late after logon, or drops while it sleeps, and Qt
         # then moves the widget to the primary). Once they settle, put it back on your spot for that setup.
         self.state["placements"] = dict(self.state.get("placements") or {})
-        self.screens_timer = QTimer(self, singleShot=True, interval=1500, timeout=lambda: self._place(False))
+        self.screens_timer = QTimer(self, singleShot=True, interval=1500, timeout=self._screens_settled)
+        # Frosted background: a blurred copy of the desktop behind it, grabbed again when the wallpaper or
+        # the monitors change, and every 3 min for slideshows and icons (the blur only reruns on a change)
+        self.backdrop = Backdrop()
+        self.noise_pm = QPixmap.fromImage(noise_tile())
+        self._frost_img, self._frost_key = None, None
+        self.backdrop_timer = QTimer(self, interval=180_000, timeout=self.refresh_backdrop)
+        self.backdrop_timer.start()
+        QTimer.singleShot(400, self.refresh_backdrop)
         app = QGuiApplication.instance()
         app.screenAdded.connect(self._screen_added)
         app.screenRemoved.connect(lambda s: self._screens_changed("removed", s))
@@ -769,6 +924,23 @@ class Widget(QWidget):
     def _screens_changed(self, what, s):
         log(f"monitor {what}: {s.name()}")
         self.screens_timer.start()                    # monitors flap a few times: wait until they settle
+
+    def _screens_settled(self):
+        self._place(False)
+        self.refresh_backdrop()
+
+    def refresh_backdrop(self):
+        if self.state["background"] != "frosted":
+            return
+        t0 = time.perf_counter()
+        try:
+            changed = self.backdrop.refresh(float(self.state.get("blur_px") or 10))
+        except Exception:
+            log("backdrop: " + traceback.format_exc())
+            return
+        if changed:
+            log(f"backdrop: desktop grabbed and blurred in {(time.perf_counter() - t0) * 1000:.0f} ms")
+            self.update()
 
     def apply_layer(self):
         hwnd = int(self.winId())
@@ -935,6 +1107,9 @@ class Widget(QWidget):
         if msg.message == WM_EXITSIZEMOVE:          # you finished dragging it: that is the spot to keep
             QTimer.singleShot(50, self._remember_place)
             return False, 0
+        if msg.message == WM_SETTINGCHANGE and msg.wParam == SPI_SETDESKWALLPAPER:
+            QTimer.singleShot(1500, self.refresh_backdrop)   # after the wallpaper's fade-in
+            return False, 0
         if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
             if self._peeking:
                 self.peek_timer.stop()
@@ -958,6 +1133,8 @@ class Widget(QWidget):
         # Not saved here: Windows and Qt also move it (a monitor that drops out), and that must not
         # replace your spot. Your own drags and resizes save it (WM_EXITSIZEMOVE, mouseReleaseEvent).
         self.card.hide()
+        if self.state["background"] == "frosted":
+            self.update()                             # the blurred desktop slides along under it
 
     def _icon(self, size: int = 64) -> QIcon:
         pm = QPixmap(size, size)
@@ -1559,9 +1736,13 @@ class Widget(QWidget):
     def paintEvent(self, _):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        glass = self.state["background"] == "glass"
+        bg = self.state["background"]
+        src = self.backdrop.source(window_rect(int(self.winId()))) if bg == "frosted" else None
+        glass = bg in ("glass", "frosted")            # frosted before its first grab: the dark glass
         a = max(0.62 if glass else 0.0, 0.42 * self.reveal)
-        if a > 0.01:
+        if src is not None:
+            self.paint_frosted(p, src)
+        elif a > 0.01:
             r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
             p.setPen(QPen(QColor(255, 255, 255, int(40 * max(a, 0.3))), 1))
             p.setBrush(QColor(12, 15, 22, int(255 * a)))
@@ -1616,6 +1797,67 @@ class Widget(QWidget):
             for d in (-8, 0, 8):
                 p.drawEllipse(QPointF(x, self.height() / 2 + d), 1.4, 1.4)
                 p.drawEllipse(QPointF(self.width() / 2 + d, y), 1.4, 1.4)
+
+    def paint_frosted(self, p: QPainter, src: QRectF):
+        """Frosted glass, cached: it is redrawn only when the widget moves, resizes, the desktop changes or
+        the hover tint animates, not for every repaint (pulses repaint 30 times a second)."""
+        dpr = self.devicePixelRatioF()
+        key = (src.getRect(), self.width(), self.height(), dpr, round(self.reveal, 2), self.backdrop.sig)
+        if key != self._frost_key:
+            img = QImage(round(self.width() * dpr), round(self.height() * dpr),
+                         QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(0)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self._draw_frosted(q, src)
+            q.end()
+            self._frost_img, self._frost_key = img, key
+        p.drawImage(0, 0, self._frost_img)
+
+    def _draw_frosted(self, p: QPainter, src: QRectF):
+        """Frosted glass: the blurred desktop behind it with a little more colour, a dark tint that deepens
+        under the mouse, fine grain, light from the top left and a hairline edge."""
+        r = QRectF(self.rect())
+        w, h = r.width(), r.height()
+        shape = QPainterPath()
+        shape.addRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 16, 16)
+        Mode = QPainter.CompositionMode
+        p.save()
+        p.setClipPath(shape)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        img = self.backdrop.img
+        p.drawImage(r, img, src)
+        p.setCompositionMode(Mode.CompositionMode_SoftLight)     # vibrancy: richer colour and contrast
+        p.setOpacity(0.5)
+        p.drawImage(r, img, src)
+        p.setOpacity(1.0)
+        p.setCompositionMode(Mode.CompositionMode_SourceOver)
+        t = 0.24 + 0.18 * self.reveal                             # tint, for the text; deeper on hover
+        tint = QLinearGradient(0, 0, 0, h)
+        tint.setColorAt(0, QColor(14, 17, 26, int(255 * t)))
+        tint.setColorAt(1, QColor(8, 10, 16, int(255 * min(1.0, t + 0.12))))
+        p.fillRect(r, QBrush(tint))
+        glow = QRadialGradient(QPointF(w * 0.12, -h * 0.25), max(w * 0.45, 160))
+        glow.setColorAt(0, QColor(255, 255, 255, 26))
+        glow.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(r, QBrush(glow))
+        sheen = QLinearGradient(0, 0, 0, min(h, 110))
+        sheen.setColorAt(0, QColor(255, 255, 255, 24))
+        sheen.setColorAt(0.4, QColor(255, 255, 255, 6))
+        sheen.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(QRectF(0, 0, w, min(h, 110)), QBrush(sheen))
+        p.setCompositionMode(Mode.CompositionMode_Overlay)        # grain
+        p.setOpacity(0.12)
+        p.drawTiledPixmap(r, self.noise_pm)
+        p.restore()
+        edge = QLinearGradient(0, 0, 0, h)
+        edge.setColorAt(0, QColor(255, 255, 255, 78))
+        edge.setColorAt(0.45, QColor(255, 255, 255, 22))
+        edge.setColorAt(1, QColor(255, 255, 255, 36))
+        p.setPen(QPen(QBrush(edge), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
 
     def _node_pt(self, sha):
         if sha in self.g.commits and self.g.commits[sha].x >= 0:
@@ -2030,6 +2272,8 @@ class Widget(QWidget):
     def _set(self, key, value):
         self.state[key] = value
         self._save()
+        if key == "background":
+            self.refresh_backdrop()
         self.update()
 
     def fill_menu(self, m: QMenu, hit):
@@ -2067,7 +2311,8 @@ class Widget(QWidget):
         m.addSeparator()
         bg = m.addMenu("Background")
         self._style_menu(bg)
-        for key, text in (("transparent", "Transparent (panel on hover)"), ("glass", "Dark glass panel")):
+        for key, text in (("transparent", "Transparent (panel on hover)"), ("glass", "Dark glass panel"),
+                          ("frosted", "Frosted glass (blurred desktop)")):
             self._check(bg, text, self.state["background"] == key, lambda k=key: self._set("background", k))
         lay = m.addMenu("Window layer")
         self._style_menu(lay)
