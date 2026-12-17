@@ -98,7 +98,7 @@ gh auth setup-git
 | **Click** a `+N` pill | Expands the commits inside it |
 | **Mouse wheel** | Scrolls back in time; it slides back to the newest commits after 90 s |
 | **Double-click** empty space | Jumps to the newest commits |
-| **Drag** the widget | Moves it |
+| **Drag** the widget | Moves it; the spot is kept for each set of monitors (see below) |
 | **Drag any edge or corner** | Resizes it, wider or taller; the size and position survive restarts and reboots |
 | **Shift + wheel** | Scrolls up and down when you made the widget shorter than its branches |
 | **Double-click** the top or bottom edge | Goes back to fitting the height to the branches on screen |
@@ -125,6 +125,12 @@ Settings live in `config.json` next to the script (created on first start, see [
 | `hotkey` | `W` | Letter or digit for the Ctrl+Alt hotkey that brings the widget to the front |
 
 Window position and size, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
+
+**Several monitors.** The widget remembers where you dragged it for each set of connected monitors, by monitor
+(maker, model and serial, so it doesn't matter that Windows renumbers `DISPLAYn`). A second screen that shows up a
+few seconds after logon, or drops out while it sleeps, no longer pulls the widget to the main screen for good:
+once the monitors settle it goes back to your spot on that screen. Only your own drags and resizes change the
+spot. `branchwatch.pyw place` puts it back by hand.
 
 ### More than one repository
 

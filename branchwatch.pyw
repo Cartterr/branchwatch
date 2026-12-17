@@ -81,8 +81,9 @@ DEFAULT_CONFIG = {
 }
 DEFAULT_STATE = {
     "repo": "",                      # clone URL the known branches and colours belong to
-    "x": None, "y": None, "width": 820,
+    "x": None, "y": None, "width": 820,  # where you last dragged it (any monitor setup)
     "height": None,                  # None = fit the lanes on screen; a number = the height you dragged
+    "placements": {},                # monitor setup -> {"screen", "dx", "dy"}: your spot on that set of monitors
     "background": "transparent",     # transparent | glass
     "layer": "desktop",              # desktop | top | normal
     "locked": False,
@@ -137,6 +138,7 @@ WM_WINDOWPOSCHANGING, WM_MOUSEACTIVATE, MA_NOACTIVATE, WM_HOTKEY = 0x0046, 0x002
 HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
 GWL_EXSTYLE, WS_EX_TOPMOST = -20, 0x8
 SWP_SHOWWINDOW = 0x40
+WM_EXITSIZEMOVE = 0x0232                     # the end of a drag (startSystemMove) or a keyboard move
 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
 HOTKEY_ID, HOTKEY_VK, HOTKEY_TEXT = 0x5741, 0x57, "Ctrl+Alt+W"
 EDGE = 7.0                                   # px along the borders that resize the widget
@@ -175,6 +177,23 @@ def save_json(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
+
+
+def screen_ids() -> dict:
+    """The connected monitors by a stable name (maker, model, serial): Windows renumbers DISPLAYn."""
+    out = {}
+    for s in sorted(QGuiApplication.screens(), key=lambda s: (s.geometry().x(), s.geometry().y())):
+        base = " ".join(p for p in (s.manufacturer(), s.model() or s.name(), s.serialNumber()) if p) or s.name()
+        sid, n = base, 2
+        while sid in out:                        # two identical monitors without a serial
+            sid, n = f"{base} #{n}", n + 1
+        out[sid] = s
+    return out
+
+
+def layout_key(ids: dict) -> str:
+    """One monitor setup, e.g. "AU Optronics B160QAN + Dell Inc. DELL U2419H 0A1B2C3D"."""
+    return " + ".join(sorted(ids))
 
 
 GITHUB_RE = re.compile(r"^(?:https?://github\.com/|git@github\.com:)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
@@ -668,6 +687,16 @@ class Widget(QWidget):
         self.pulse_timer = QTimer(self, interval=33, timeout=self._pulse_tick)
         self.save_timer = QTimer(self, singleShot=True, interval=600, timeout=lambda: save_json(STATE_PATH, self.state))
         self.peek_timer = QTimer(self, singleShot=True, timeout=self._end_peek)
+        # Monitors come and go (a second screen shows up late after logon, or drops while it sleeps, and Qt
+        # then moves the widget to the primary). Once they settle, put it back on your spot for that setup.
+        self.state["placements"] = dict(self.state.get("placements") or {})
+        self.screens_timer = QTimer(self, singleShot=True, interval=1500, timeout=lambda: self._place(False))
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._screen_added)
+        app.screenRemoved.connect(lambda s: self._screens_changed("removed", s))
+        app.primaryScreenChanged.connect(lambda s: self._screens_changed("new primary", s))
+        for s in QGuiApplication.screens():
+            s.geometryChanged.connect(lambda _r, s=s: self._screens_changed("moved", s))
 
         self.tray = QSystemTrayIcon(self._icon(), self)
         self.tray_menu = QMenu()
@@ -681,7 +710,7 @@ class Widget(QWidget):
 
         self.resize(max(MIN_W, int(state.get("width") or 820)),
                     max(self.min_height(), int(state.get("height") or HEADER + 4 + 3 * LANE + AXIS + 8)))
-        self._place()
+        self._place(True)
 
     # ---------------------------------------------------------- window plumbing
     def _flags(self):
@@ -690,13 +719,56 @@ class Widget(QWidget):
             f |= Qt.WindowType.WindowStaysOnTopHint
         return f
 
-    def _place(self):
+    def _header_screen(self, x, y):
+        """The monitor under the widget's header (None: the header would be off every screen)."""
+        return QGuiApplication.screenAt(QRect(int(x), int(y), self.width(), 40).center())
+
+    def _place(self, initial: bool):
+        """Put the widget on your spot for the monitors connected now: the spot saved for this set of
+        monitors, else where you last dragged it (if that is on a screen now), else a primary corner."""
+        ids = screen_ids()
+        key = layout_key(ids)
+        p = self.state["placements"].get(key)
         x, y = self.state.get("x"), self.state.get("y")
-        if x is not None and y is not None and QGuiApplication.screenAt(QRect(x, y, self.width(), 40).center()):
-            self.move(x, y)
-            return
-        geo = QGuiApplication.primaryScreen().availableGeometry()
-        self.move(geo.right() - self.width() - 28, geo.top() + 28)
+        if p and p.get("screen") in ids:
+            s = ids[p["screen"]]
+            x, y = s.geometry().x() + int(p["dx"]), s.geometry().y() + int(p["dy"])
+            if self._header_screen(x, y) is None:    # e.g. the monitor got a lower resolution
+                a = s.availableGeometry()
+                x = max(a.left(), min(x, a.right() + 1 - self.width()))
+                y = max(a.top(), min(y, a.bottom() + 1 - self.height()))
+            why = "your spot for these monitors"
+        elif x is not None and y is not None and self._header_screen(x, y):
+            why = "where you last put it"
+        elif not initial and self._header_screen(self.x(), self.y()):
+            return                                    # nothing saved for these monitors: stay put
+        else:
+            geo = QGuiApplication.primaryScreen().availableGeometry()
+            x, y = geo.right() - self.width() - 28, geo.top() + 28
+            why = "default corner"
+        if initial or (x, y) != (self.x(), self.y()):
+            self.move(int(x), int(y))
+            log(f"placed at {x},{y} ({why}); monitors: {key}")
+
+    def _remember_place(self):
+        """After you drag or resize it: keep this spot for the monitors connected now (see _place)."""
+        ids = screen_ids()
+        s = self._header_screen(self.x(), self.y()) or self.screen()
+        sid = next((k for k, v in ids.items() if v is s), None)
+        self.state["x"], self.state["y"] = self.x(), self.y()
+        if sid:
+            geo = s.geometry()
+            self.state["placements"][layout_key(ids)] = {"screen": sid, "dx": self.x() - geo.x(),
+                                                         "dy": self.y() - geo.y()}
+        self._save()
+
+    def _screen_added(self, s):
+        s.geometryChanged.connect(lambda _r, s=s: self._screens_changed("moved", s))
+        self._screens_changed("added", s)
+
+    def _screens_changed(self, what, s):
+        log(f"monitor {what}: {s.name()}")
+        self.screens_timer.start()                    # monitors flap a few times: wait until they settle
 
     def apply_layer(self):
         hwnd = int(self.winId())
@@ -758,6 +830,8 @@ class Widget(QWidget):
             self.selftest()
         elif cmd == "reload":
             self.reload()
+        elif cmd == "place":                # back to your spot for the monitors connected now
+            self._place(False)
 
     def reload(self):
         """Re-read config.json (e.g. after --repo or "Change repository...") and start over on its repo."""
@@ -858,6 +932,9 @@ class Widget(QWidget):
         if et != b"windows_generic_MSG":
             return False, 0
         msg = wt.MSG.from_address(int(message))
+        if msg.message == WM_EXITSIZEMOVE:          # you finished dragging it: that is the spot to keep
+            QTimer.singleShot(50, self._remember_place)
+            return False, 0
         if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
             if self._peeking:
                 self.peek_timer.stop()
@@ -878,8 +955,8 @@ class Widget(QWidget):
         self.save_timer.start()
 
     def moveEvent(self, e):
-        self.state["x"], self.state["y"] = self.x(), self.y()
-        self._save()
+        # Not saved here: Windows and Qt also move it (a monitor that drops out), and that must not
+        # replace your spot. Your own drags and resizes save it (WM_EXITSIZEMOVE, mouseReleaseEvent).
         self.card.hide()
 
     def _icon(self, size: int = 64) -> QIcon:
@@ -1800,8 +1877,7 @@ class Widget(QWidget):
         if self._resize_edges:
             self._resize_edges = 0
             self.state["width"] = self.width()
-            self.state["x"], self.state["y"] = self.x(), self.y()
-            self._save()                      # kept in data/state.json: same size after a reboot
+            self._remember_place()            # kept in data/state.json: same size and spot after a reboot
             self.fit(True, force=True)
             return
         if e.button() == Qt.MouseButton.LeftButton and self._press is not None:
@@ -2112,7 +2188,7 @@ def main():
         if running or not load_json(STATE_PATH, DEFAULT_STATE)["autostart"]:
             return
         cmd = ""
-    if running or cmd in ("peek", "refresh", "quit", "selftest"):
+    if running or cmd in ("peek", "refresh", "quit", "selftest", "place"):
         # already running (or a command for the running one): pass it on, never start a second copy
         ok = send_command("reload" if restart else (cmd or "peek"))
         if cmd or restart:
