@@ -644,6 +644,11 @@ class BIH(ctypes.Structure):
                 ("biClrUsed", wt.DWORD), ("biClrImportant", wt.DWORD)]
 
 
+class BITMAPINFO(ctypes.Structure):
+    # room for colour masks / a palette after the header, in case a driver writes them
+    _fields_ = [("bmiHeader", BIH), ("bmiColors", wt.DWORD * 256)]
+
+
 def window_rect(hwnd) -> QRect:
     """A window's rectangle in physical screen pixels."""
     r = wt.RECT()
@@ -668,11 +673,14 @@ def grab_desktop():
     try:
         if not user32.PrintWindow(progman, mdc, PW_RENDERFULLCONTENT):
             return None
-        bi = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)   # top-down 32-bit
+        bi = BITMAPINFO()
+        bi.bmiHeader = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)   # top-down 32-bit
         buf = ctypes.create_string_buffer(w * h * 4)
         if gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0) != h:
             return None
-        return QImage(buf.raw, w, h, w * 4, QImage.Format.Format_RGB32).copy(), rect.topLeft()
+        raw = buf.raw                       # kept alive until the copy is done
+        img = QImage(raw, w, h, w * 4, QImage.Format.Format_RGB32).copy()
+        return img, rect.topLeft()
     finally:
         gdi32.SelectObject(mdc, old)
         gdi32.DeleteObject(bmp)
@@ -2509,7 +2517,14 @@ def main():
 
     def on_conn():
         sock = server.nextPendingConnection()
-        sock.readyRead.connect(lambda: w.handle_command(bytes(sock.readAll().data()).decode("utf-8", "replace")))
+
+        def on_ready():
+            cmd = bytes(sock.readAll().data()).decode("utf-8", "replace")
+            # Run it from the event loop, not inside the socket's signal: a command that pumps events
+            # (selftest) let the socket be deleted under its own readyRead, and the heap broke (2026-12-17).
+            QTimer.singleShot(0, lambda: w.handle_command(cmd))
+
+        sock.readyRead.connect(on_ready)
         sock.disconnected.connect(sock.deleteLater)
 
     server.newConnection.connect(on_conn)
