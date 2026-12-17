@@ -826,6 +826,10 @@ class Widget(QWidget):
         self.scroll_anim.finished.connect(lambda: self.fit(True))
         self.reveal_anim = QVariantAnimation(self, duration=160, easingCurve=QEasingCurve.Type.OutCubic)
         self.reveal_anim.valueChanged.connect(self._on_reveal_value)
+        # frosted: the glass gets darker only while the mouse is on the top bar, the handle to drag it by
+        self.grip, self._grip_target = 0.0, 0.0
+        self.grip_anim = QVariantAnimation(self, duration=180, easingCurve=QEasingCurve.Type.OutCubic)
+        self.grip_anim.valueChanged.connect(self._on_grip_value)
 
         self.poll = QTimer(self, interval=int(cfg["poll_seconds"] * 1000), timeout=lambda: self.refresh(True))
         self.tick = QTimer(self, interval=30_000, timeout=self.update)
@@ -1059,6 +1063,18 @@ class Widget(QWidget):
             move(view(lab["parts"][0][1].center()))
             out.append(f"hover label: hover={self.hover and self.hover[0]} {self.hover and self.hover[2]}")
             self.card.grab().save(os.path.join(DATA, "selftest-card-label.png"))
+            move(QPointF(self.width() * 0.4, HEADER / 2))           # the top bar's empty middle
+            t0 = time.time()
+            while time.time() - t0 < 0.4:
+                QApplication.processEvents()
+            on_bar = (self._grip_target, round(self.grip, 2), self.cursor().shape().name)
+            self.grab().save(os.path.join(DATA, "selftest-topbar.png"))
+            move(QPointF(self.width() * 0.4, self.height() * 0.6))  # over the graph
+            t0 = time.time()
+            while time.time() - t0 < 0.4:
+                QApplication.processEvents()
+            out.append(f"top bar tint: on the bar {on_bar}, over the graph "
+                       f"{(self._grip_target, round(self.grip, 2))}")
             move(QPointF(self.width() / 2, HEADER + 4 + 2))
             before, h_before = self.scroll, self.height()
             wheel = QWheelEvent(QPointF(200, 120), QPointF(self.mapToGlobal(QPoint(200, 120))), QPoint(0, 0),
@@ -1800,9 +1816,9 @@ class Widget(QWidget):
 
     def paint_frosted(self, p: QPainter, src: QRectF):
         """Frosted glass, cached: it is redrawn only when the widget moves, resizes, the desktop changes or
-        the hover tint animates, not for every repaint (pulses repaint 30 times a second)."""
+        the top-bar tint animates, not for every repaint (pulses repaint 30 times a second)."""
         dpr = self.devicePixelRatioF()
-        key = (src.getRect(), self.width(), self.height(), dpr, round(self.reveal, 2), self.backdrop.sig)
+        key = (src.getRect(), self.width(), self.height(), dpr, round(self.grip, 2), self.backdrop.sig)
         if key != self._frost_key:
             img = QImage(round(self.width() * dpr), round(self.height() * dpr),
                          QImage.Format.Format_ARGB32_Premultiplied)
@@ -1817,7 +1833,7 @@ class Widget(QWidget):
 
     def _draw_frosted(self, p: QPainter, src: QRectF):
         """Frosted glass: the blurred desktop behind it with a little more colour, a dark tint that deepens
-        under the mouse, fine grain, light from the top left and a hairline edge."""
+        while the mouse is on the top bar, fine grain, light from the top left and a hairline edge."""
         r = QRectF(self.rect())
         w, h = r.width(), r.height()
         shape = QPainterPath()
@@ -1833,7 +1849,7 @@ class Widget(QWidget):
         p.drawImage(r, img, src)
         p.setOpacity(1.0)
         p.setCompositionMode(Mode.CompositionMode_SourceOver)
-        t = 0.24 + 0.18 * self.reveal                             # tint, for the text; deeper on hover
+        t = 0.24 + 0.18 * self.grip                     # tint, for the text; deeper with the mouse on the top bar
         tint = QLinearGradient(0, 0, 0, h)
         tint.setColorAt(0, QColor(14, 17, 26, int(255 * t)))
         tint.setColorAt(1, QColor(8, 10, 16, int(255 * min(1.0, t + 0.12))))
@@ -2095,10 +2111,14 @@ class Widget(QWidget):
             return
         hit = self.hit_test(pos)
         edges = self.edges_at(pos)
+        on_bar = pos.y() < HEADER + 2 and not self.state["locked"]   # the top bar: the handle to move it
+        self._set_grip(1.0 if on_bar else 0.0)
         if edges:
             self.setCursor(self.edge_cursor(edges))
         elif hit and hit[0] in ("commit", "pill", "label", "title", "status", "newchip"):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+        elif on_bar:
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.unsetCursor()
         self.set_hover(hit)
@@ -2218,11 +2238,25 @@ class Widget(QWidget):
         self.reveal_anim.setEndValue(float(target))
         self.reveal_anim.start()
 
+    def _on_grip_value(self, v):
+        self.grip = float(v)
+        self.update()
+
+    def _set_grip(self, target: float):
+        if target == self._grip_target:
+            return
+        self._grip_target = target
+        self.grip_anim.stop()
+        self.grip_anim.setStartValue(self.grip)
+        self.grip_anim.setEndValue(float(target))
+        self.grip_anim.start()
+
     def enterEvent(self, e):
         self._reveal(1.0)
 
     def leaveEvent(self, e):
         self._reveal(0.0)
+        self._set_grip(0.0)
         self.set_hover(None)
         self.unsetCursor()
 

@@ -127,7 +127,8 @@ Settings live in `config.json` next to the script (created on first start, see [
 Window position and size, options, known branches and branch colours are kept in `data/state.json`; the log is `data/widget.log`.
 
 **Frosted glass.** Background → "Frosted glass (blurred desktop)" puts the wallpaper behind the widget under a
-light blur, with a soft tint that deepens under the mouse, fine grain and a faint light along the top edge. The
+light blur, with a soft tint, fine grain and a faint light along the top edge. The glass gets darker only while
+the mouse is on the top bar (the handle to drag it by, with a move cursor), not when you hover the graph. The
 blur comes from the desktop itself (wallpaper and icons, rendered without any windows), grabbed again when the
 wallpaper or the monitors change and every 3 minutes; it costs about 0.1 s each time the desktop really changed.
 `blur_px` in `state.json` sets the strength (default 10).
