@@ -419,6 +419,7 @@ def fetch_activity(slug: str, days: int) -> dict | None:
         p = by_num.get(num) or {}
         items.append({"id": iid, "kind": kind, "login": login or "", "ts": ts, "pr": num,
                       "title": p.get("title") or f"#{num}", "lines": body_lines(body)[:40], "url": url,
+                      "body": (body or "").replace("\r\n", "\n").strip(),
                       "path": path, "head": (p.get("head") or {}).get("ref", ""), "sha": sha or ""})
 
     for p in pulls:
@@ -992,6 +993,7 @@ class Widget(QWidget):
         self.feed_scroll = 0.0
         self.feed_max = 0.0
         self.feed_hits: list = []
+        self.copied: dict = {}               # item id -> when its text was copied (check mark for a moment)
         self.hover_target = None             # (segment, sha) a hovered PR item points at in the graph
         self.hover_t0 = 0.0
         self.f_feed = font(11.5)
@@ -1940,6 +1942,30 @@ class Widget(QWidget):
         p.setPen(QPen(QColor(255, 255, 255, 200) if hover else qc(border, 0.85 * alpha), 1.4 if hover else 1.2))
         p.drawRoundedRect(r, 9.5, 9.5)
 
+    def _copy_icon(self, p, r: QRectF, done: bool, hover: bool):
+        """Two small overlapping pages; a check mark for a moment after copying."""
+        p.save()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if done:
+            p.setPen(QPen(QColor(MAIN_COLOR).lighter(120), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                          Qt.PenJoinStyle.RoundJoin))
+            path = QPainterPath(QPointF(r.left() + 1.5, r.center().y()))
+            path.lineTo(r.left() + 4.8, r.bottom() - 2)
+            path.lineTo(r.right() - 1, r.top() + 2)
+            p.drawPath(path)
+        else:
+            p.setPen(QPen(QColor(236, 239, 246, 235 if hover else 120), 1.1))
+            p.drawRoundedRect(QRectF(r.left() + 3.5, r.top() + 0.5, 8, 9), 1.8, 1.8)
+            p.setBrush(QColor(15, 18, 26))
+            p.drawRoundedRect(QRectF(r.left() + 0.5, r.top() + 3, 8, 9), 1.8, 1.8)
+        p.restore()
+
+    def copy_item(self, it):
+        QGuiApplication.clipboard().setText(it.get("body") or "")
+        self.copied[it["id"]] = time.time()
+        self.update()
+        QTimer.singleShot(1700, self.update)
+
     def paint_feed(self, p: QPainter):
         self.feed_hits = []
         fw = self.feed_w()
@@ -1951,7 +1977,7 @@ class Widget(QWidget):
         fm, fmb, fms = QFontMetricsF(self.f_feed), QFontMetricsF(self.f_feed_b), QFontMetricsF(self.f_feed_s)
         vc = int(Qt.AlignmentFlag.AlignVCenter.value)
         center = int(Qt.AlignmentFlag.AlignCenter.value)
-        hov = self.hover[1] if self.hover and self.hover[0] in ("act", "actpr") else None
+        hov = self.hover[1] if self.hover and self.hover[0] in ("act", "actpr", "actcopy") else None
         p.save()
         y = HEADER + 6
 
@@ -2053,10 +2079,17 @@ class Widget(QWidget):
             snippet = it["lines"][0] if it["lines"] else (it["path"] or it["title"])
             if it["path"] and it["lines"]:
                 snippet = f"{it['path'].rsplit('/', 1)[-1]}: {snippet}"
+            sr = right - (18 if it.get("body") else 0)
             p.setFont(self.f_feed_s)
             p.setPen(QColor(236, 239, 246, 165 if new else 120))
-            p.drawText(QRectF(tx, r.top() + 17, right - tx, 16), vc,
-                       fms.elidedText(snippet, Qt.TextElideMode.ElideRight, right - tx))
+            p.drawText(QRectF(tx, r.top() + 17, sr - tx, 16), vc,
+                       fms.elidedText(snippet, Qt.TextElideMode.ElideRight, sr - tx))
+            if it.get("body"):
+                ir = QRectF(right - 12, r.top() + 19, 12, 12)
+                on = bool(self.hover and self.hover[0] == "actcopy" and self.hover[1] is it)
+                self._copy_icon(p, ir, self.copied.get(it["id"], 0) > time.time() - 1.6, on)
+                hr = ir.adjusted(-5, -4, 5, 4)
+                self.feed_hits.append((hr, ("actcopy", it, hr)))
             self.feed_hits.append((r, ("act", it, r)))
         if self.feed_max > 0:                          # "more below/above": small dots under the last label
             hidden = len(items) - per
@@ -2130,6 +2163,12 @@ class Widget(QWidget):
 
     def _activity_rows(self, hit):
         kind = hit[0]
+        if kind == "actcopy":
+            it = hit[1]
+            n = len(it["body"].splitlines())
+            return [("chips", [("COPY", INK, QColor(MAIN_COLOR))], ""),
+                    ("text", f"Copy {it['login']}'s whole message ({n} line{'s' if n != 1 else ''}, as written)", None),
+                    ("hint", "click: copy to the clipboard")], QColor(MAIN_COLOR)
         if kind == "act":
             it = hit[1]
             col = QColor(KIND_COLORS.get(it["kind"], "#8B949E"))
@@ -2572,7 +2611,7 @@ class Widget(QWidget):
         self.hover = hit
         focus = hit[-1] if hit and hit[0] in ("commit", "pill", "label") else None
         self.hover_target = None
-        if hit and hit[0] in ("act", "actpr") and self.g:
+        if hit and hit[0] in ("act", "actpr", "actcopy") and self.g:
             self.hover_target = self._pr_target(hit[1])
             if self.hover_target:
                 focus = self.hover_target[0]
@@ -2727,6 +2766,8 @@ class Widget(QWidget):
             self.update()
         elif kind == "actpr":
             open_url(hit[1]["url"])
+        elif kind == "actcopy":
+            self.copy_item(hit[1])
         elif kind == "acthead":
             self.mark_activity_read()
         elif kind == "newchip":
