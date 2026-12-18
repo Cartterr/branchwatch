@@ -78,6 +78,7 @@ DEFAULT_CONFIG = {
     "recent_glow_hours": 24,
     "return_to_newest_seconds": 90,
     "trunk_branches": ["main", "master", "develop", "trunk", "release/*"],
+    "activity_days": 21,             # how far back the PR activity column looks
     "hotkey": "W",                   # Ctrl+Alt+<letter or digit> brings it to the front; one per instance
 }
 DEFAULT_STATE = {
@@ -95,6 +96,10 @@ DEFAULT_STATE = {
     "peek_on_new": True,             # pop above all windows for a moment when a branch appears
     "known": {},                     # branch -> first seen (unix, 0 = before the widget)
     "colors": {},                    # branch -> colour index, so a branch keeps its colour
+    "feed": True,                    # PR activity column on the right (reviews, comments, replies)
+    "notify_comments": True,         # toast when someone else reviews or comments on a PR
+    "activity_read_until": None,     # PR activity before this time counts as read
+    "activity_read": [],             # ids of single items read after that (clicked)
 }
 
 # ---------------------------------------------------------------- look
@@ -164,6 +169,9 @@ EDGE = 7.0                                   # px along the borders that resize 
 CORNER = 16.0                                # px from a corner that resize both ways
 E_L, E_T, E_R, E_B = 1, 2, 4, 8
 MIN_W = 420
+FEED_W = 318.0                               # PR activity column
+FEED_GAP = 12.0
+FEED_ROW = 40.0
 
 
 class WINDOWPOS(ctypes.Structure):
@@ -311,6 +319,168 @@ def fetch_prs(slug: str) -> dict:
     return by_head
 
 
+def _gh_exe() -> str:
+    return shutil.which("gh") or r"C:\Program Files\GitHub CLI\gh.exe"
+
+
+def gh_api(path: str, timeout: int = 45):
+    out = subprocess.run([_gh_exe(), "api", path], capture_output=True, timeout=timeout, creationflags=gg.NO_WINDOW)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.decode("utf-8", "replace").strip()[:300])
+    return json.loads(out.stdout.decode("utf-8", "replace") or "null")
+
+
+_GH_LOGIN = None
+
+
+def gh_login() -> str:
+    """The GitHub account gh is signed in as ("" if unknown): its own comments are not "new"."""
+    global _GH_LOGIN
+    if _GH_LOGIN is None:
+        try:
+            _GH_LOGIN = (gh_api("user") or {}).get("login", "")
+        except Exception as e:
+            log(f"gh user failed: {e}")
+            return ""
+    return _GH_LOGIN
+
+
+def iso_ts(s: str) -> float:
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc).timestamp() if s else 0.0
+
+
+def body_lines(body: str) -> list[str]:
+    """A comment's readable lines: markdown marks, quotes, code blocks and images left out."""
+    out, fence = [], False
+    for ln in (body or "").replace("\r", "").splitlines():
+        s = ln.strip()
+        if s.startswith("```"):
+            fence = not fence
+            continue
+        if fence or not s or s.startswith((">", "<!--", "![", "<img", "---", "|")):
+            continue
+        s = re.sub(r"^#+\s*", "", s)
+        s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+        s = re.sub(r"(\*\*|__|`)", "", s)
+        if s:
+            out.append(s)
+    return out
+
+
+def login_email(login: str) -> str:
+    """The noreply address the avatar cache understands for a GitHub login."""
+    return f"{login}@users.noreply.github.com" if login else ""
+
+
+def fetch_login_avatars(logins) -> None:
+    os.makedirs(AVATARS, exist_ok=True)
+    index_path = os.path.join(AVATARS, "index.json")
+    index = load_json(index_path, {})
+    now, changed = time.time(), False
+    for login in sorted(set(l for l in logins if l)):
+        key = avatar_key(login_email(login))
+        entry = index.get(key) or {}
+        if entry.get("ok") or now - entry.get("t", 0) < 86400:
+            continue
+        ok = False
+        try:
+            req = urllib.request.Request(f"https://github.com/{login}.png?size=64", headers={"User-Agent": APP_NAME})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read(2_000_000)
+            with open(os.path.join(AVATARS, key + ".img"), "wb") as f:
+                f.write(data)
+            ok = True
+        except Exception as e:
+            log(f"avatar for {login}: {e}")
+        index[key] = {"ok": ok, "t": now}
+        changed = True
+    if changed:
+        save_json(index_path, index)
+
+
+VERBS = {"comment": "commented on", "reply": "replied in", "inline": "commented on code in",
+         "CHANGES_REQUESTED": "requested changes on", "APPROVED": "approved", "COMMENTED": "reviewed",
+         "DISMISSED": "dismissed a review on", "opened": "opened", "merged": "merged", "closed": "closed"}
+KIND_COLORS = {"CHANGES_REQUESTED": "#F85149", "APPROVED": "#3FB950", "merged": "#A371F7", "closed": "#F85149",
+               "opened": "#58A6FF", "reply": "#39D0C8", "inline": "#FFA657"}
+
+
+def fetch_activity(slug: str, days: int) -> dict | None:
+    """Recent PR conversation: reviews, comments, code comments and replies, PRs opened/merged/closed."""
+    if not slug or not os.path.exists(_gh_exe()):
+        return None
+    since_ts = time.time() - days * 86400
+    since = dt.datetime.fromtimestamp(since_ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pulls = gh_api(f"repos/{slug}/pulls?state=all&sort=updated&direction=desc&per_page=30") or []
+    by_num = {p["number"]: p for p in pulls}
+    items, open_prs = [], []
+
+    def add(kind, login, ts, num, body, url, iid, path=""):
+        p = by_num.get(num) or {}
+        items.append({"id": iid, "kind": kind, "login": login or "", "ts": ts, "pr": num,
+                      "title": p.get("title") or f"#{num}", "lines": body_lines(body)[:40], "url": url,
+                      "path": path, "head": (p.get("head") or {}).get("ref", "")})
+
+    for p in pulls:
+        n = p["number"]
+        recent = iso_ts(p["updated_at"]) >= since_ts
+        if not recent and p["state"] != "open":
+            continue
+        author = (p.get("user") or {}).get("login", "")
+        created = iso_ts(p["created_at"])
+        if created >= since_ts:
+            add("opened", author, created, n, p.get("body") or "", p["html_url"], f"pr{n}-open")
+        reviews = gh_api(f"repos/{slug}/pulls/{n}/reviews?per_page=100") or []
+        latest: dict = {}
+        for r in reviews:
+            st, who = r.get("state", ""), (r.get("user") or {}).get("login", "")
+            if st == "PENDING":
+                continue
+            if st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") and who != author:
+                latest[who] = st
+            ts = iso_ts(r.get("submitted_at") or "")
+            if ts >= since_ts and (st != "COMMENTED" or (r.get("body") or "").strip()):
+                add(st, who, ts, n, r.get("body") or "", r.get("html_url") or p["html_url"], f"rv{r['id']}")
+        if p.get("merged_at") and iso_ts(p["merged_at"]) >= since_ts:
+            who = ""
+            try:
+                who = ((gh_api(f"repos/{slug}/pulls/{n}") or {}).get("merged_by") or {}).get("login", "")
+            except Exception as e:
+                log(f"pr {n} merged_by: {e}")
+            add("merged", who, iso_ts(p["merged_at"]), n, "", p["html_url"], f"pr{n}-merged")
+        elif p.get("closed_at") and iso_ts(p["closed_at"]) >= since_ts:
+            add("closed", "", iso_ts(p["closed_at"]), n, "", p["html_url"], f"pr{n}-closed")
+        if p["state"] == "open":
+            open_prs.append({"number": n, "title": p["title"], "url": p["html_url"], "author": author,
+                             "draft": bool(p.get("draft")), "head": (p.get("head") or {}).get("ref", ""),
+                             "reviews": latest})
+
+    for c in gh_api(f"repos/{slug}/issues/comments?since={since}&sort=created&direction=desc&per_page=100") or []:
+        ts = iso_ts(c["created_at"])
+        if ts < since_ts:
+            continue
+        num = int(c["issue_url"].rsplit("/", 1)[1])
+        add("comment", (c.get("user") or {}).get("login", ""), ts, num, c.get("body") or "", c["html_url"], f"ic{c['id']}")
+    for c in gh_api(f"repos/{slug}/pulls/comments?since={since}&sort=created&direction=desc&per_page=100") or []:
+        ts = iso_ts(c["created_at"])
+        if ts < since_ts:
+            continue
+        num = int(c["pull_request_url"].rsplit("/", 1)[1])
+        line = c.get("line") or c.get("original_line")
+        path = (c.get("path") or "") + (f":{line}" if line else "")
+        add("reply" if c.get("in_reply_to_id") else "inline", (c.get("user") or {}).get("login", ""), ts, num,
+            c.get("body") or "", c["html_url"], f"rc{c['id']}", path)
+
+    items.sort(key=lambda i: -i["ts"])
+    items = items[:60]
+    try:
+        fetch_login_avatars([i["login"] for i in items] + [p["author"] for p in open_prs]
+                            + [w for p in open_prs for w in p["reviews"]])
+    except Exception as e:
+        log(f"login avatars failed: {e}")
+    return {"me": gh_login(), "items": items, "open": open_prs, "days": days}
+
+
 NOREPLY_RE = re.compile(r"^(?:(\d+)\+)?([^@+]+)@users\.noreply\.github\.com$", re.IGNORECASE)
 
 
@@ -383,6 +553,7 @@ class Loader(QObject):
         self.cfg = cfg
         self.busy = False
         self.queued = None
+        self.activity = None            # last fetch_activity() result, read by the widget with the PR list
 
     def start(self, do_fetch: bool, do_prs: bool):
         if self.busy:
@@ -411,6 +582,10 @@ class Loader(QObject):
                 prs = fetch_prs(self.cfg["github_slug"])
             except Exception as e:
                 log(f"pr list failed: {e}")
+            try:
+                self.activity = fetch_activity(self.cfg["github_slug"], int(self.cfg.get("activity_days", 21)))
+            except Exception as e:
+                log(f"activity failed: {e}")
             if raw:
                 try:
                     fetch_avatars(self.cfg["github_slug"], raw[0])
@@ -468,6 +643,10 @@ class Card(QWidget):
                 rh = (QFontMetricsF(self.f_text).lineSpacing() + 1) * len(row[1]) + 2
             elif kind == "hint":
                 rh = QFontMetricsF(self.f_hint).lineSpacing() + 9
+            elif kind == "body":
+                fm = QFontMetricsF(self.f_text)
+                br = fm.boundingRect(QRectF(0, 0, inner, 4000), int(Qt.TextFlag.TextWordWrap.value), row[1])
+                rh = min(br.height(), fm.lineSpacing() * 22) + 4
             else:  # gap
                 rh = row[1]
             out.append((row, h, rh))
@@ -477,6 +656,7 @@ class Card(QWidget):
     def show_rows(self, rows, anchor: QRect, accent):
         self.hide_timer.stop()
         self.rows, self.accent = rows, QColor(accent)
+        self.W = 470.0 if any(r[0] == "body" for r in rows) else Card.W
         self.layout_rows, h = self._measure()
         w, sh = self.W, self.SH
         self.resize(int(w + 2 * sh), int(h + 2 * sh))
@@ -574,6 +754,15 @@ class Card(QWidget):
                     p.drawText(QRectF(left, ly, inner, fm.lineSpacing()), int(Qt.AlignmentFlag.AlignVCenter.value),
                                fm.elidedText(bullet + item, Qt.TextElideMode.ElideRight, inner))
                     ly += fm.lineSpacing() + 1
+            elif kind == "body":
+                p.setFont(self.f_text)
+                p.setPen(QColor(214, 219, 229))
+                p.save()
+                p.setClipRect(QRectF(left, y, inner, rh))
+                p.drawText(QRectF(left, y, inner, 4000),
+                           int((Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop).value) | int(Qt.TextFlag.TextWordWrap.value),
+                           row[1])
+                p.restore()
             elif kind == "hint":
                 p.setPen(QPen(QColor(255, 255, 255, 22), 1))
                 p.drawLine(QPointF(left, y + 3), QPointF(left + inner, y + 3))
@@ -796,6 +985,16 @@ class Widget(QWidget):
         self.raw = None
         self.g = None
         self.prs: dict = {}
+        self.activity = None                 # fetch_activity() result
+        self.activity_ids: set | None = None # ids seen in the last load (to toast only what is new)
+        self.feed_scroll = 0.0
+        self.feed_max = 0.0
+        self.feed_hits: list = []
+        self.f_feed = font(11.5)
+        self.f_feed_b = font(11.5, QFont.Weight.DemiBold)
+        self.f_feed_s = font(10.5)
+        if self.state.get("activity_read_until") is None:   # first run: the last 3 days show as new
+            self.state["activity_read_until"] = time.time() - 3 * 86400
         self.err = ""
         self.last_sync = 0.0
         self.last_pr = 0.0
@@ -1196,6 +1395,8 @@ class Widget(QWidget):
         if prs is not None:
             self.prs = prs
             self.last_pr = time.time()
+            if self.loader.activity is not None:
+                self._on_activity(self.loader.activity)
         if raw:
             if fetched and not err:
                 self.last_sync = time.time()
@@ -1418,13 +1619,13 @@ class Widget(QWidget):
     def _update_scroll_range(self, keep_pinned=False):
         if not self.g:
             return
-        self.max_scroll = max(0.0, self.content_w - self.width())
+        self.max_scroll = max(0.0, self.content_w - self.view_w())
         if keep_pinned and self.pinned:
             self.scroll = self.max_scroll
         self.scroll = max(0.0, min(self.scroll, self.max_scroll))
 
     def visible_lanes(self, scroll) -> tuple[int, int]:
-        x0, x1 = scroll + PAD + 40, scroll + self.width() - PAD - 20  # ignore what sits in the fades
+        x0, x1 = scroll + PAD + 40, scroll + self.view_w() - PAD - 20  # ignore what sits in the fades
         lanes = [l for l, spans in self.lane_ext.items() if any(a < x1 and b > x0 for a, b in spans)]
         return min(lanes + [0]), max(lanes + [0])
 
@@ -1489,8 +1690,9 @@ class Widget(QWidget):
 
     def render_layer(self):
         dpr = self.devicePixelRatioF()
-        w, h = self.width(), self.height()
-        img = QImage(int(w * dpr), int(h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
+        W, h = self.width(), self.height()
+        w = self.view_w()                      # the graph's part of the widget (the PR column is on its right)
+        img = QImage(int(W * dpr), int(h * dpr), QImage.Format.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
         img.fill(Qt.GlobalColor.transparent)
         self.layer = img
@@ -1662,6 +1864,254 @@ class Widget(QWidget):
             fp.fillRect(QRectF(w - PAD - fade, 0, fade, h), gr)
         fp.end()
 
+    # ---------------------------------------------------------- PR activity column
+    def feed_w(self) -> float:
+        if not self.state.get("feed", True) or self.activity is None or self.width() < 640:
+            return 0.0
+        return min(FEED_W, self.width() * 0.42)
+
+    def view_w(self) -> float:
+        """Width of the graph's part: the whole widget, minus the PR activity column when it shows."""
+        fw = self.feed_w()
+        return self.width() - (fw + FEED_GAP - 4 if fw else 0.0)
+
+    def is_unread(self, it) -> bool:
+        me = (self.activity or {}).get("me", "")
+        if not it["login"] or it["login"] == me:
+            return False
+        return it["ts"] > (self.state.get("activity_read_until") or 0) and it["id"] not in self.state.get("activity_read", [])
+
+    def unread_items(self) -> list:
+        return [it for it in (self.activity or {}).get("items", []) if self.is_unread(it)]
+
+    def mark_activity_read(self):
+        self.state["activity_read_until"] = time.time()
+        self.state["activity_read"] = []
+        self._save()
+        self.update()
+
+    def _on_activity(self, act):
+        had = self.activity is not None
+        self.activity = act
+        ids = {it["id"] for it in act["items"]}
+        if self.activity_ids is not None:
+            fresh = [it for it in act["items"] if it["id"] not in self.activity_ids and self.is_unread(it)]
+            if fresh:
+                it = fresh[0]
+                more = f" (+{len(fresh) - 1} more)" if len(fresh) > 1 else ""
+                log(f"new PR activity: {[(i['kind'], i['login'], i['pr']) for i in fresh]}")
+                if self.state.get("notify_comments", True):
+                    self.toast_url = it["url"]
+                    text = " ".join(it["lines"])[:180] or it["title"]
+                    self.tray.showMessage(f"{it['login']} {VERBS.get(it['kind'], it['kind'])} #{it['pr']}{more}",
+                                          text, self._icon(), 12_000)
+                if self.state["peek_on_new"]:
+                    self.peek(12)
+        self.activity_ids = ids
+        if not had:
+            self._update_scroll_range(keep_pinned=True)
+            self.layer_dirty = True
+        self.update()
+
+    @staticmethod
+    def _decision(pr) -> tuple[str, str]:
+        """(text, colour) of an open PR's review state."""
+        revs = pr["reviews"]
+        ch = [w for w, s in revs.items() if s == "CHANGES_REQUESTED"]
+        ok = [w for w, s in revs.items() if s == "APPROVED"]
+        if pr["draft"]:
+            return "draft", PR_COLORS["DRAFT"]
+        if ch:
+            return "changes requested · " + ", ".join(ch), "#F85149"
+        if ok:
+            return "approved · " + ", ".join(ok), "#3FB950"
+        return "waiting for review", "#F2CC60"
+
+    def paint_feed(self, p: QPainter):
+        self.feed_hits = []
+        fw = self.feed_w()
+        if not fw:
+            return
+        act = self.activity
+        w, h = self.width(), self.height()
+        panel = QRectF(w - PAD + 4 - fw, HEADER + 2, fw, h - HEADER - 8)
+        if not act["items"]:                           # nothing to list: a short panel, not an empty box
+            panel.setHeight(min(panel.height(), 26 + 21 * len(act["open"][:3]) + 34))
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 60))
+        p.drawRoundedRect(panel.adjusted(-1, 0, 1, 2), 11, 11)
+        p.setBrush(QColor(15, 18, 26, 222))
+        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
+        p.drawRoundedRect(panel, 10, 10)
+        left, right = panel.left() + 10, panel.right() - 10
+        fm, fmb, fms = QFontMetricsF(self.f_feed), QFontMetricsF(self.f_feed_b), QFontMetricsF(self.f_feed_s)
+        vc = int(Qt.AlignmentFlag.AlignVCenter.value)
+
+        # title: what this column is, and how many new things are in it
+        y = panel.top() + 4
+        unread = self.unread_items()
+        p.setFont(self.f_feed_b)
+        p.setPen(TEXT)
+        p.drawText(QRectF(left, y, 160, 20), vc, "PR activity")
+        if unread:
+            text = f"{len(unread)} NEW"
+            cw = self.fm_chip.horizontalAdvance(text) + 14
+            cr = QRectF(right - cw, y + 2, cw, 16)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(NEW_BG)
+            p.drawRoundedRect(cr, 8, 8)
+            p.setFont(self.f_chip)
+            p.setPen(INK)
+            p.drawText(cr, int(Qt.AlignmentFlag.AlignCenter.value), text)
+        else:
+            p.setFont(self.f_feed_s)
+            p.setPen(FAINT)
+            t = f"last {act['days']} days"
+            p.drawText(QRectF(right - 120, y, 120, 20), int((Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter).value), t)
+        self.feed_hits.append((QRectF(panel.left(), y, fw, 20), ("acthead", unread, QRectF(panel.left(), y, fw, 20))))
+        y += 22
+
+        # open PRs: their review state at a glance
+        for pr in act["open"][:3]:
+            text, col = self._decision(pr)
+            chip = f"#{pr['number']}"
+            cw = self.fm_chip.horizontalAdvance(chip) + 12
+            cr = QRectF(left, y + 3, cw, 15)
+            c = QColor(col)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(qc(c, 0.30))
+            p.drawRoundedRect(cr, 7, 7)
+            p.setFont(self.f_chip)
+            p.setPen(c.lighter(135))
+            p.drawText(cr, int(Qt.AlignmentFlag.AlignCenter.value), chip)
+            p.setFont(self.f_feed)
+            p.setPen(c.lighter(120))
+            tx = cr.right() + 7
+            p.drawText(QRectF(tx, y, right - tx, 21), vc, fm.elidedText(text, Qt.TextElideMode.ElideRight, right - tx))
+            r = QRectF(panel.left(), y, fw, 21)
+            self.feed_hits.append((r, ("actpr", pr, r)))
+            y += 21
+        p.setPen(QPen(QColor(255, 255, 255, 24), 1))
+        p.drawLine(QPointF(left, y + 3), QPointF(right, y + 3))
+        y += 6
+
+        # the conversation, newest first; the wheel scrolls it
+        items = act["items"]
+        top, bottom = y, panel.bottom() - 4
+        self.feed_max = max(0.0, len(items) * FEED_ROW - (bottom - top))
+        self.feed_scroll = min(self.feed_scroll, self.feed_max)
+        p.setClipRect(QRectF(panel.left(), top, fw, bottom - top))
+        if not items:
+            p.setFont(self.f_feed)
+            p.setPen(FAINT)
+            p.drawText(QRectF(left, top + 4, right - left, 20), vc, f"No PR comments in {act['days']} days")
+        me = act.get("me", "")
+        hov = self.hover[1]["id"] if self.hover and self.hover[0] == "act" else None
+        for i, it in enumerate(items):
+            ry = top + i * FEED_ROW - self.feed_scroll
+            if ry + FEED_ROW < top or ry > bottom:
+                continue
+            row = QRectF(panel.left() + 3, ry, fw - 6, FEED_ROW - 2)
+            new = self.is_unread(it)
+            if it["id"] == hov:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(255, 255, 255, 16))
+                p.drawRoundedRect(row, 7, 7)
+            if new:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(NEW_BG)
+                p.drawEllipse(QPointF(panel.left() + 6.5, ry + 12), 2.6, 2.6)
+            av = QRectF(left, ry + 4, 17, 17)
+            self.card.draw_avatar(p, av, it["login"] or "?", login_email(it["login"]))
+            tx = av.right() + 7
+            when_t = ago(it["ts"]).replace(" ago", "").replace("just now", "now")
+            ww = fms.horizontalAdvance(when_t)
+            p.setFont(self.f_feed_s)
+            p.setPen(TEXT if new else FAINT)
+            p.drawText(QRectF(right - ww - 1, ry + 2, ww + 2, 20), vc, when_t)
+            who = "you" if it["login"] and it["login"] == me else (it["login"] or "someone")
+            verb = f" {VERBS.get(it['kind'], it['kind'])} "
+            pr_t = f"#{it['pr']}"
+            avail = right - ww - 8 - tx
+            p.setFont(self.f_feed_b)
+            kc = QColor(KIND_COLORS.get(it["kind"], "#C9D1D9"))
+            p.setPen(TEXT if new else QColor(236, 239, 246, 205))
+            nw = min(fmb.horizontalAdvance(who), avail * 0.45)
+            p.drawText(QRectF(tx, ry + 2, nw + 2, 20), vc, fmb.elidedText(who, Qt.TextElideMode.ElideRight, nw))
+            x = tx + nw
+            p.setFont(self.f_feed)
+            p.setPen(kc.lighter(115) if it["kind"] in KIND_COLORS else MUTED)
+            vw = min(fm.horizontalAdvance(verb), max(0.0, avail - (x - tx) - fmb.horizontalAdvance(pr_t)))
+            p.drawText(QRectF(x, ry + 2, vw + 2, 20), vc, fm.elidedText(verb, Qt.TextElideMode.ElideRight, vw))
+            x += vw
+            p.setFont(self.f_feed_b)
+            p.setPen(TEXT if new else MUTED)
+            p.drawText(QRectF(x, ry + 2, fmb.horizontalAdvance(pr_t) + 2, 20), vc, pr_t)
+            snippet = it["lines"][0] if it["lines"] else (it["path"] or it["title"])
+            if it["path"] and it["lines"]:
+                snippet = f"{it['path'].rsplit('/', 1)[-1]}: {snippet}"
+            p.setFont(self.f_feed_s)
+            p.setPen(QColor(236, 239, 246, 175) if new else QColor(236, 239, 246, 120))
+            p.drawText(QRectF(tx, ry + 20, right - tx, 17), vc,
+                       fms.elidedText(snippet, Qt.TextElideMode.ElideRight, right - tx))
+            vis = row.intersected(QRectF(panel.left(), top, fw, bottom - top))
+            self.feed_hits.append((vis, ("act", it, vis)))
+        p.restore()
+        if self.feed_max > 0:                          # a thin scroll indicator
+            span = bottom - top
+            k = span / (span + self.feed_max)
+            bar_h = max(18.0, span * k)
+            by = top + (span - bar_h) * (self.feed_scroll / self.feed_max)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 50))
+            p.drawRoundedRect(QRectF(panel.right() - 4, by, 2.5, bar_h), 1.2, 1.2)
+
+    def _activity_rows(self, hit):
+        kind = hit[0]
+        if kind == "act":
+            it = hit[1]
+            col = QColor(KIND_COLORS.get(it["kind"], "#8B949E"))
+            label = {"comment": "COMMENT", "reply": "REPLY", "inline": "CODE COMMENT", "CHANGES_REQUESTED": "CHANGES REQUESTED",
+                     "APPROVED": "APPROVED", "COMMENTED": "REVIEW", "opened": "PR OPENED", "merged": "MERGED",
+                     "closed": "CLOSED", "DISMISSED": "DISMISSED"}.get(it["kind"], it["kind"].upper())
+            chips = [(label, INK, col), (f"PR #{it['pr']}", TEXT, QColor(255, 255, 255, 36))]
+            if self.is_unread(it):
+                chips.insert(0, ("NEW", INK, NEW_BG))
+            rows = [("chips", chips, ago(it["ts"])), ("title", it["title"]),
+                    ("who", [(it["login"] or "?", login_email(it["login"]))],
+                     f"{it['login'] or 'someone'}  ·  {when(int(it['ts']))}", None)]
+            if it["path"]:
+                rows.append(("text", it["path"], MUTED))
+            if it["lines"]:
+                rows.append(("body", "\n".join(it["lines"])))
+            rows.append(("hint", "click: open on GitHub (marks it read)"))
+            return rows, col
+        if kind == "actpr":
+            pr = hit[1]
+            text, col = self._decision(pr)
+            n = pr["number"]
+            mine = [it for it in self.activity["items"] if it["pr"] == n]
+            rows = [("chips", [(f"PR #{n} OPEN", INK, QColor(PR_COLORS["OPEN"]))], pr["head"]), ("title", pr["title"]),
+                    ("who", [(pr["author"], login_email(pr["author"]))], f"opened by {pr['author']}", MUTED),
+                    ("text", text, QColor(col))]
+            if pr["reviews"]:
+                rows.append(("list", [f"{w}: {s.replace('_', ' ').lower()}" for w, s in pr["reviews"].items()]))
+            if mine:
+                last = mine[0]
+                rows.append(("text", f"last: {last['login']} {VERBS.get(last['kind'], last['kind'])} it, {ago(last['ts'])}", MUTED))
+            rows.append(("hint", "click: open the PR"))
+            return rows, QColor(col)
+        if kind == "acthead":
+            unread = hit[1]
+            if not unread:
+                return [("chips", [("PR ACTIVITY", INK, QColor(MAIN_COLOR))], ""),
+                        ("text", "Nothing new from others. Reviews, comments and replies show here.", MUTED)], QColor(MAIN_COLOR)
+            items = [f"{it['login']} {VERBS.get(it['kind'], it['kind'])} #{it['pr']} · {ago(it['ts'])}" for it in unread[:8]]
+            return [("chips", [(f"{len(unread)} NEW", INK, NEW_BG)], ""), ("list", items),
+                    ("hint", "click: mark all as read")], NEW_BG
+        return None, None
+
     def _shadow_text(self, p, rect, flags, text, color):
         p.setPen(QColor(0, 0, 0, 140))
         p.drawText(rect.translated(0, 1), flags, text)
@@ -1779,13 +2229,14 @@ class Widget(QWidget):
             inner.addRoundedRect(QRectF(self.rect()).adjusted(EDGE, EDGE, -EDGE, -EDGE), 8, 8)
             p.fillPath(ring.subtracted(inner), QColor(0, 0, 0, 2))
         self.paint_header(p)
+        self.paint_feed(p)
         if self.layer_dirty or self.layer is None or self.layer.size() != self.size() * self.devicePixelRatioF():
             self.render_layer()
         p.drawImage(0, 0, self.layer)
 
         if self.g:
             p.translate(-self.scroll, -self.yoff)
-            p.setClipRect(QRectF(PAD + self.scroll, self.yoff, self.width() - 2 * PAD, self.height()))
+            p.setClipRect(QRectF(PAD + self.scroll, self.yoff, self.view_w() - 2 * PAD, self.height()))
             # hover ring
             if self.hover and self.hover[0] == "commit":
                 pt = self._node_pt(self.hover[1])
@@ -1896,7 +2347,13 @@ class Widget(QWidget):
                 if r.adjusted(-3, -3, 3, 3).contains(pos):
                     return hit
             return None
-        if not self.g or pos.x() < PAD or pos.x() > self.width() - PAD:
+        fw = self.feed_w()
+        if fw and pos.x() > self.width() - PAD + 4 - fw:
+            for r, hit in self.feed_hits:
+                if r.contains(pos):
+                    return hit
+            return None
+        if not self.g or pos.x() < PAD or pos.x() > self.view_w() - PAD:
             return None
         if pos.y() > self.height() - AXIS - 4:
             return None
@@ -1954,6 +2411,8 @@ class Widget(QWidget):
         return img or None
 
     def card_rows(self, hit):
+        if hit[0] in ("act", "actpr", "acthead"):
+            return self._activity_rows(hit)
         g = self.g
         slug = self.cfg["github_slug"]
         if hit[0] == "commit":
@@ -2187,12 +2646,25 @@ class Widget(QWidget):
             open_url(base)
         elif kind == "status":
             self.refresh(True, True)
+        elif kind == "act":
+            it = hit[1]
+            read = self.state.setdefault("activity_read", [])
+            if it["id"] not in read:
+                read.append(it["id"])
+                del read[:-300]
+                self._save()
+            open_url(it["url"])
+            self.update()
+        elif kind == "actpr":
+            open_url(hit[1]["url"])
+        elif kind == "acthead":
+            self.mark_activity_read()
         elif kind == "newchip":
             names = hit[1]
             newest = max(names, key=lambda n: self.state["known"].get(n, 0))
             pt = self._node_pt(self.g.branches[newest].sha) if newest in self.g.branches else None
             if pt is not None:
-                self.scroll_to(pt.x() - self.width() / 2)
+                self.scroll_to(pt.x() - self.view_w() / 2)
 
     def wheelEvent(self, e):
         d = e.angleDelta()
@@ -2201,6 +2673,11 @@ class Widget(QWidget):
             return
         self.card.hide()
         self.set_hover(None)
+        fw = self.feed_w()
+        if fw and e.position().x() > self.width() - PAD + 4 - fw:
+            self.feed_scroll = max(0.0, min(self.feed_max, self.feed_scroll - delta / 120 * FEED_ROW))
+            self.update()
+            return
         if e.modifiers() & Qt.KeyboardModifier.ShiftModifier and self.vshift_max > 0:
             cur = self.yoff - (self.lane_max - self.vmax) * LANE
             self.vshift = max(0.0, min(self.vshift_max, cur - delta / 120 * LANE))
@@ -2307,6 +2784,9 @@ class Widget(QWidget):
     def _toggle(self, key):
         self.state[key] = not self.state[key]
         self._save()
+        if key == "feed":
+            self._update_scroll_range(keep_pinned=True)
+            self.layer_dirty = True
         if key == "autostart":
             set_autostart(self.state[key])
         self.update()
@@ -2368,6 +2848,11 @@ class Widget(QWidget):
         self._check(m, "Notify on new branches", self.state["notify_branches"], lambda: self._toggle("notify_branches"))
         self._check(m, "Pop up when a branch appears", self.state["peek_on_new"], lambda: self._toggle("peek_on_new"))
         self._check(m, "Notify on new commits", self.state["notify_commits"], lambda: self._toggle("notify_commits"))
+        self._check(m, "Notify on PR reviews and comments", self.state["notify_comments"],
+                    lambda: self._toggle("notify_comments"))
+        self._check(m, "Show PR activity column", self.state["feed"], lambda: self._toggle("feed"))
+        if self.unread_items():
+            m.addAction("Mark PR activity as read").triggered.connect(lambda _=False: self.mark_activity_read())
         self._check(m, "Start with Windows", self.state["autostart"], lambda: self._toggle("autostart"))
         m.addSeparator()
         m.addAction("Hide widget" if self.isVisible() else "Show widget").triggered.connect(

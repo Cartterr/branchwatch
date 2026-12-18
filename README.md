@@ -34,6 +34,7 @@ The graph reads like a metro map. `main` runs through the middle in green and ev
 | --- | --- |
 | 🌿 **Live branch graph** | Metro-style lanes, rounded fork and merge curves, PR numbers and states on the branch labels. Commits from the last 24 h glow. |
 | 🔔 **New-branch alerts** | Windows notification, a pulse on the new tip and a `NEW` chip for 24 h. The widget also pops above your windows for about 12 s, without taking focus. |
+| 💬 **PR activity column** | On the right, under the sync status: each open PR's review state (changes requested, approved, waiting), then the latest reviews, comments, code comments and replies with who wrote them and when. New ones from other people get a dot, a `N NEW` chip and a toast; hover for the full comment, click to open it on GitHub. Needs `gh`. |
 | 🖱️ **Hover for details** | **Commits:** title, author with their GitHub profile picture, date and time, how long ago, SHA. **`+N` pills:** the commits inside and who wrote them. **Branch labels:** last commit, ahead/behind `main` and the PR. |
 | 🪟 **Made for the desktop** | Transparent background that stays readable on light and dark wallpapers. Sits behind your windows; press **Ctrl+Alt+W** to bring it to the front. |
 | 🧠 **Readable history** | Long linear runs collapse into `+N` pills (click to expand). Branches that were merged and deleted keep their names, read from the merge commits. Each branch keeps its colour. |
@@ -113,6 +114,7 @@ Settings live in `config.json` next to the script (created on first start, see [
 
 | Key | Default | Meaning |
 | --- | --- | --- |
+| `activity_days` | `21` | How far back the PR activity column looks |
 | `repo` | | GitHub `owner/name`, or any git clone URL (links and PR chips need GitHub) |
 | `title` | repo name | Title in the header |
 | `poll_seconds` | `60` | How often to `git fetch` |
