@@ -2100,48 +2100,33 @@ class Widget(QWidget):
         return pt
 
     def _paint_pr_target(self, p):
+        """Quiet link from a hovered PR item to the graph: the other lanes dim (focus), the branch gets a
+        faint halo and the commit it is about one thin ring that slowly breathes."""
         seg_id, sha = self.hover_target
         seg = self.g.segments[seg_id]
         color = self.colors.get(seg_id, QColor(MAIN_COLOR))
         t = time.time() - self.hover_t0
-        # a bright pulse running along the branch's lane, from its first commit to its tip
-        pts = [pt for pt in (self._sha_pt(s) for s in seg.commits) if pt is not None]
-        seen, line = set(), []
-        for pt in pts:
-            k = (round(pt.x()), round(pt.y()))
-            if k not in seen:
-                seen.add(k)
+        fade = min(1.0, t / 0.25)
+        line, seen = [], set()
+        for pt in (self._sha_pt(s) for s in seg.commits):
+            if pt is not None and (round(pt.x()), round(pt.y())) not in seen:
+                seen.add((round(pt.x()), round(pt.y())))
                 line.append(pt)
         if len(line) > 1:
             path = QPainterPath(line[0])
             for pt in line[1:]:
                 path.lineTo(pt)
-            glow = QPen(qc(color.lighter(140), 0.35), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
-            p.setPen(glow)
+            p.setPen(QPen(qc(color, 0.16 * fade), 8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(path)
-            k = (t % 1.4) / 1.4
-            head = path.pointAtPercent(k)
-            g = QRadialGradient(head, 14)
-            g.setColorAt(0, QColor(255, 255, 255, 230))
-            g.setColorAt(0.35, qc(color.lighter(150), 0.8))
-            g.setColorAt(1, qc(color, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(g)
-            p.drawEllipse(head, 14, 14)
-        # nodes of the branch light up, the commit the comment is about ripples
-        for pt in line:
-            p.setPen(QPen(QColor(255, 255, 255, 170), 1.6))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(pt, R + 2.5, R + 2.5)
         pt = self._sha_pt(sha)
         if pt is not None:
-            for off in (0.0, 0.5):
-                k = ((t / 1.2 + off) % 1.0)
-                p.setPen(QPen(qc(color.lighter(130), 1 - k), 2.2))
-                p.drawEllipse(pt, R + 4 + 16 * k, R + 4 + 16 * k)
-            p.setPen(QPen(QColor(255, 255, 255, 240), 2.2))
-            p.drawEllipse(pt, R + 4, R + 4)
+            k = (math.sin(t * 2 * math.pi / 2.2) + 1) / 2          # 0..1, one breath every 2.2 s
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(qc(color.lighter(130), (0.15 + 0.25 * (1 - k)) * fade), 1.2))
+            p.drawEllipse(pt, R + 5 + 3 * k, R + 5 + 3 * k)
+            p.setPen(QPen(qc(QColor(255, 255, 255), 0.85 * fade), 1.5))
+            p.drawEllipse(pt, R + 2.5, R + 2.5)
 
     def _activity_rows(self, hit):
         kind = hit[0]
