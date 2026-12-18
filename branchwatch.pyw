@@ -1927,6 +1927,15 @@ class Widget(QWidget):
             return "approved · " + ", ".join(ok), "#3FB950"
         return "waiting for review", "#F2CC60"
 
+    def _label_box(self, p, r: QRectF, border: QColor, alpha: float = 1.0, hover=False):
+        """The same dark rounded label the branch names use, so the column belongs to the graph."""
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, int(70 * alpha)))
+        p.drawRoundedRect(r.adjusted(-1, 0, 1, 2), 10, 10)
+        p.setBrush(QColor(15, 18, 26, int(228 * alpha)))
+        p.setPen(QPen(QColor(255, 255, 255, 200) if hover else qc(border, 0.85 * alpha), 1.4 if hover else 1.2))
+        p.drawRoundedRect(r, 9.5, 9.5)
+
     def paint_feed(self, p: QPainter):
         self.feed_hits = []
         fw = self.feed_w()
@@ -1934,138 +1943,127 @@ class Widget(QWidget):
             return
         act = self.activity
         w, h = self.width(), self.height()
-        panel = QRectF(w - PAD + 4 - fw, HEADER + 2, fw, h - HEADER - 8)
-        if not act["items"]:                           # nothing to list: a short panel, not an empty box
-            panel.setHeight(min(panel.height(), 26 + 21 * len(act["open"][:3]) + 34))
-        p.save()
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(0, 0, 0, 60))
-        p.drawRoundedRect(panel.adjusted(-1, 0, 1, 2), 11, 11)
-        p.setBrush(QColor(15, 18, 26, 222))
-        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        p.drawRoundedRect(panel, 10, 10)
-        left, right = panel.left() + 10, panel.right() - 10
+        x0, x1 = w - PAD + 4 - fw, w - PAD + 4
         fm, fmb, fms = QFontMetricsF(self.f_feed), QFontMetricsF(self.f_feed_b), QFontMetricsF(self.f_feed_s)
         vc = int(Qt.AlignmentFlag.AlignVCenter.value)
+        center = int(Qt.AlignmentFlag.AlignCenter.value)
+        hov = self.hover[1] if self.hover and self.hover[0] in ("act", "actpr") else None
+        p.save()
+        y = HEADER + 6
 
-        # title: what this column is, and how many new things are in it
-        y = panel.top() + 4
+        # one pill per open PR, like a branch label: "#9  changes requested · leonelmerino", then the NEW count
         unread = self.unread_items()
-        p.setFont(self.f_feed_b)
-        p.setPen(TEXT)
-        p.drawText(QRectF(left, y, 160, 20), vc, "PR activity")
-        if unread:
-            text = f"{len(unread)} NEW"
-            cw = self.fm_chip.horizontalAdvance(text) + 14
-            cr = QRectF(right - cw, y + 2, cw, 16)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(NEW_BG)
-            p.drawRoundedRect(cr, 8, 8)
-            p.setFont(self.f_chip)
-            p.setPen(INK)
-            p.drawText(cr, int(Qt.AlignmentFlag.AlignCenter.value), text)
-        else:
+        rows_pr = act["open"][:2]
+        if not rows_pr and not act["items"]:
+            text = f"no PR activity in {act['days']} days"
+            tw = fms.horizontalAdvance(text)
+            r = QRectF(x1 - tw - 24, y, tw + 24, 21)
+            self._pill(p, r)
             p.setFont(self.f_feed_s)
             p.setPen(FAINT)
-            t = f"last {act['days']} days"
-            p.drawText(QRectF(right - 120, y, 120, 20), int((Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter).value), t)
-        self.feed_hits.append((QRectF(panel.left(), y, fw, 20), ("acthead", unread, QRectF(panel.left(), y, fw, 20))))
-        y += 22
-
-        # open PRs: their review state at a glance
-        for pr in act["open"][:3]:
+            p.drawText(r, center, text)
+            p.restore()
+            return
+        for i, pr in enumerate(rows_pr):
             text, col = self._decision(pr)
+            c = QColor(col)
             chip = f"#{pr['number']}"
             cw = self.fm_chip.horizontalAdvance(chip) + 12
-            cr = QRectF(left, y + 3, cw, 15)
-            c = QColor(col)
+            badge = f"{len(unread)} NEW" if unread and i == 0 else ""
+            bw = self.fm_chip.horizontalAdvance(badge) + 14 if badge else 0
+            avail = fw - 16 - cw - 7 - (bw + 6 if badge else 0)
+            tw = min(fm.horizontalAdvance(text), avail)
+            r = QRectF(x1 - (16 + cw + 7 + tw + (bw + 6 if badge else 0)), y, 16 + cw + 7 + tw, 21)
+            self._label_box(p, r, c, hover=hov is pr)
+            cr = QRectF(r.left() + 7, r.top() + 3.5, cw, r.height() - 7)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(qc(c, 0.30))
             p.drawRoundedRect(cr, 7, 7)
             p.setFont(self.f_chip)
             p.setPen(c.lighter(135))
-            p.drawText(cr, int(Qt.AlignmentFlag.AlignCenter.value), chip)
+            p.drawText(cr, center, chip)
             p.setFont(self.f_feed)
-            p.setPen(c.lighter(120))
-            tx = cr.right() + 7
-            p.drawText(QRectF(tx, y, right - tx, 21), vc, fm.elidedText(text, Qt.TextElideMode.ElideRight, right - tx))
-            r = QRectF(panel.left(), y, fw, 21)
+            p.setPen(TEXT)
+            p.drawText(QRectF(cr.right() + 7, r.top(), tw + 2, r.height()), vc,
+                       fm.elidedText(text, Qt.TextElideMode.ElideRight, tw))
             self.feed_hits.append((r, ("actpr", pr, r)))
-            y += 21
-        p.setPen(QPen(QColor(255, 255, 255, 24), 1))
-        p.drawLine(QPointF(left, y + 3), QPointF(right, y + 3))
-        y += 6
-
-        # the conversation, newest first; the wheel scrolls it
-        items = act["items"]
-        top, bottom = y, panel.bottom() - 4
-        self.feed_max = max(0.0, len(items) * FEED_ROW - (bottom - top))
-        self.feed_scroll = min(self.feed_scroll, self.feed_max)
-        p.setClipRect(QRectF(panel.left(), top, fw, bottom - top))
-        if not items:
-            p.setFont(self.f_feed)
-            p.setPen(FAINT)
-            p.drawText(QRectF(left, top + 4, right - left, 20), vc, f"No PR comments in {act['days']} days")
-        me = act.get("me", "")
-        hov = self.hover[1]["id"] if self.hover and self.hover[0] == "act" else None
-        for i, it in enumerate(items):
-            ry = top + i * FEED_ROW - self.feed_scroll
-            if ry + FEED_ROW < top or ry > bottom:
-                continue
-            row = QRectF(panel.left() + 3, ry, fw - 6, FEED_ROW - 2)
-            new = self.is_unread(it)
-            if it["id"] == hov:
+            if badge:
+                br = QRectF(x1 - bw, y + 2.5, bw, 16)
                 p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(255, 255, 255, 16))
-                p.drawRoundedRect(row, 7, 7)
+                p.setBrush(QColor(0, 0, 0, 60))
+                p.drawRoundedRect(br.adjusted(-1, 0, 1, 2), 9, 9)
+                p.setBrush(NEW_BG)
+                p.drawRoundedRect(br, 8, 8)
+                p.setFont(self.f_chip)
+                p.setPen(INK)
+                p.drawText(br, center, badge)
+                self.feed_hits.append((br.adjusted(-3, -3, 3, 3), ("acthead", unread, br)))
+            y += 25
+
+        # the conversation, newest first: one label per item; the wheel scrolls it a whole item at a time
+        items = act["items"]
+        top, bottom = y + 2, h - AXIS + 6
+        per = max(1, int((bottom - top + 4) // FEED_ROW))
+        self.feed_max = float(max(0, len(items) - per)) * FEED_ROW
+        self.feed_scroll = min(self.feed_scroll, self.feed_max)
+        first = int(round(self.feed_scroll / FEED_ROW))
+        me = act.get("me", "")
+        for k, it in enumerate(items[first:first + per]):
+            ry = top + k * FEED_ROW
+            r = QRectF(x0, ry, fw, FEED_ROW - 5)
+            new = self.is_unread(it)
+            kc = QColor(KIND_COLORS.get(it["kind"], "#8B949E"))
+            a = 1.0 if new else 0.78
+            self._label_box(p, r, kc if new else QColor(255, 255, 255, 70), a, hover=hov is it)
+            left, right = r.left() + 9, r.right() - 9
             if new:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(NEW_BG)
-                p.drawEllipse(QPointF(panel.left() + 6.5, ry + 12), 2.6, 2.6)
-            av = QRectF(left, ry + 4, 17, 17)
+                p.drawEllipse(QPointF(r.left() + 5, r.top() + r.height() / 2), 2.4, 2.4)
+                left += 3
+            av = QRectF(left, r.top() + (r.height() - 20) / 2, 20, 20)
             self.card.draw_avatar(p, av, it["login"] or "?", login_email(it["login"]))
-            tx = av.right() + 7
+            tx = av.right() + 8
             when_t = ago(it["ts"]).replace(" ago", "").replace("just now", "now")
             ww = fms.horizontalAdvance(when_t)
             p.setFont(self.f_feed_s)
-            p.setPen(TEXT if new else FAINT)
-            p.drawText(QRectF(right - ww - 1, ry + 2, ww + 2, 20), vc, when_t)
+            p.setPen(QColor("#FFD33D") if new else FAINT)
+            p.drawText(QRectF(right - ww - 1, r.top() + 2, ww + 2, 17), vc, when_t)
             who = "you" if it["login"] and it["login"] == me else (it["login"] or "someone")
             verb = f" {VERBS.get(it['kind'], it['kind'])} "
             pr_t = f"#{it['pr']}"
             avail = right - ww - 8 - tx
             p.setFont(self.f_feed_b)
-            kc = QColor(KIND_COLORS.get(it["kind"], "#C9D1D9"))
-            p.setPen(TEXT if new else QColor(236, 239, 246, 205))
+            p.setPen(qc(TEXT, a))
             nw = min(fmb.horizontalAdvance(who), avail * 0.45)
-            p.drawText(QRectF(tx, ry + 2, nw + 2, 20), vc, fmb.elidedText(who, Qt.TextElideMode.ElideRight, nw))
+            p.drawText(QRectF(tx, r.top() + 2, nw + 2, 17), vc, fmb.elidedText(who, Qt.TextElideMode.ElideRight, nw))
             x = tx + nw
             p.setFont(self.f_feed)
-            p.setPen(kc.lighter(115) if it["kind"] in KIND_COLORS else MUTED)
+            p.setPen(kc.lighter(120) if it["kind"] in KIND_COLORS else MUTED)
             vw = min(fm.horizontalAdvance(verb), max(0.0, avail - (x - tx) - fmb.horizontalAdvance(pr_t)))
-            p.drawText(QRectF(x, ry + 2, vw + 2, 20), vc, fm.elidedText(verb, Qt.TextElideMode.ElideRight, vw))
+            p.drawText(QRectF(x, r.top() + 2, vw + 2, 17), vc, fm.elidedText(verb, Qt.TextElideMode.ElideRight, vw))
             x += vw
             p.setFont(self.f_feed_b)
-            p.setPen(TEXT if new else MUTED)
-            p.drawText(QRectF(x, ry + 2, fmb.horizontalAdvance(pr_t) + 2, 20), vc, pr_t)
+            p.setPen(qc(TEXT, a))
+            p.drawText(QRectF(x, r.top() + 2, fmb.horizontalAdvance(pr_t) + 2, 17), vc, pr_t)
             snippet = it["lines"][0] if it["lines"] else (it["path"] or it["title"])
             if it["path"] and it["lines"]:
                 snippet = f"{it['path'].rsplit('/', 1)[-1]}: {snippet}"
             p.setFont(self.f_feed_s)
-            p.setPen(QColor(236, 239, 246, 175) if new else QColor(236, 239, 246, 120))
-            p.drawText(QRectF(tx, ry + 20, right - tx, 17), vc,
+            p.setPen(QColor(236, 239, 246, 165 if new else 120))
+            p.drawText(QRectF(tx, r.top() + 17, right - tx, 16), vc,
                        fms.elidedText(snippet, Qt.TextElideMode.ElideRight, right - tx))
-            vis = row.intersected(QRectF(panel.left(), top, fw, bottom - top))
-            self.feed_hits.append((vis, ("act", it, vis)))
-        p.restore()
-        if self.feed_max > 0:                          # a thin scroll indicator
-            span = bottom - top
-            k = span / (span + self.feed_max)
-            bar_h = max(18.0, span * k)
-            by = top + (span - bar_h) * (self.feed_scroll / self.feed_max)
+            self.feed_hits.append((r, ("act", it, r)))
+        if self.feed_max > 0:                          # "more below/above": small dots under the last label
+            hidden = len(items) - per
+            pos = first / max(1, hidden)
+            span = (per * FEED_ROW - 5)
+            bar_h = max(14.0, span * per / len(items))
+            by = top + (span - bar_h) * pos
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(255, 255, 255, 50))
-            p.drawRoundedRect(QRectF(panel.right() - 4, by, 2.5, bar_h), 1.2, 1.2)
+            p.setBrush(QColor(255, 255, 255, 70))
+            p.drawRoundedRect(QRectF(x1 + 3, by, 2.5, bar_h), 1.2, 1.2)
+        p.restore()
 
     def _activity_rows(self, hit):
         kind = hit[0]
