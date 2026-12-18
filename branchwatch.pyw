@@ -415,11 +415,11 @@ def fetch_activity(slug: str, days: int) -> dict | None:
     by_num = {p["number"]: p for p in pulls}
     items, open_prs = [], []
 
-    def add(kind, login, ts, num, body, url, iid, path=""):
+    def add(kind, login, ts, num, body, url, iid, path="", sha=""):
         p = by_num.get(num) or {}
         items.append({"id": iid, "kind": kind, "login": login or "", "ts": ts, "pr": num,
                       "title": p.get("title") or f"#{num}", "lines": body_lines(body)[:40], "url": url,
-                      "path": path, "head": (p.get("head") or {}).get("ref", "")})
+                      "path": path, "head": (p.get("head") or {}).get("ref", ""), "sha": sha or ""})
 
     for p in pulls:
         n = p["number"]
@@ -440,14 +440,16 @@ def fetch_activity(slug: str, days: int) -> dict | None:
                 latest[who] = st
             ts = iso_ts(r.get("submitted_at") or "")
             if ts >= since_ts and (st != "COMMENTED" or (r.get("body") or "").strip()):
-                add(st, who, ts, n, r.get("body") or "", r.get("html_url") or p["html_url"], f"rv{r['id']}")
+                add(st, who, ts, n, r.get("body") or "", r.get("html_url") or p["html_url"], f"rv{r['id']}",
+                    sha=r.get("commit_id") or "")
         if p.get("merged_at") and iso_ts(p["merged_at"]) >= since_ts:
             who = ""
             try:
                 who = ((gh_api(f"repos/{slug}/pulls/{n}") or {}).get("merged_by") or {}).get("login", "")
             except Exception as e:
                 log(f"pr {n} merged_by: {e}")
-            add("merged", who, iso_ts(p["merged_at"]), n, "", p["html_url"], f"pr{n}-merged")
+            add("merged", who, iso_ts(p["merged_at"]), n, "", p["html_url"], f"pr{n}-merged",
+                sha=p.get("merge_commit_sha") or "")
         elif p.get("closed_at") and iso_ts(p["closed_at"]) >= since_ts:
             add("closed", "", iso_ts(p["closed_at"]), n, "", p["html_url"], f"pr{n}-closed")
         if p["state"] == "open":
@@ -469,7 +471,7 @@ def fetch_activity(slug: str, days: int) -> dict | None:
         line = c.get("line") or c.get("original_line")
         path = (c.get("path") or "") + (f":{line}" if line else "")
         add("reply" if c.get("in_reply_to_id") else "inline", (c.get("user") or {}).get("login", ""), ts, num,
-            c.get("body") or "", c["html_url"], f"rc{c['id']}", path)
+            c.get("body") or "", c["html_url"], f"rc{c['id']}", path, c.get("commit_id") or "")
 
     items.sort(key=lambda i: -i["ts"])
     items = items[:60]
@@ -990,6 +992,8 @@ class Widget(QWidget):
         self.feed_scroll = 0.0
         self.feed_max = 0.0
         self.feed_hits: list = []
+        self.hover_target = None             # (segment, sha) a hovered PR item points at in the graph
+        self.hover_t0 = 0.0
         self.f_feed = font(11.5)
         self.f_feed_b = font(11.5, QFont.Weight.DemiBold)
         self.f_feed_s = font(10.5)
@@ -2065,6 +2069,80 @@ class Widget(QWidget):
             p.drawRoundedRect(QRectF(x1 + 3, by, 2.5, bar_h), 1.2, 1.2)
         p.restore()
 
+    def _pr_target(self, obj):
+        """(segment id, sha) in the graph for a PR item: the commit it is about, else the PR branch's tip."""
+        g = self.g
+        n = obj.get("pr") or obj.get("number")
+        head = obj.get("head", "")
+        seg = None
+        b = g.branches.get(head)
+        if b and b.sha in g.commits:
+            seg = g.commits[b.sha].seg
+        if seg is None:
+            for sg in g.segments:
+                if sg.pr == n or (head and (sg.ref == head or sg.name == head)):
+                    seg = sg.id
+                    break
+        sha = obj.get("sha", "")
+        if sha in g.commits and (seg is None or obj.get("kind") == "merged"):
+            seg = g.commits[sha].seg if seg is None else seg
+        if seg is None:
+            return None
+        if sha not in g.commits:
+            sha = g.segments[seg].commits[-1]
+        return seg, sha
+
+    def _sha_pt(self, sha):
+        pt = self._node_pt(sha)
+        if pt is None and sha in self.pill_of:
+            pill = self.pill_of[sha]
+            pt = QPointF(self.cx(pill.x), self.ly(self.g.segments[pill.seg].lane))
+        return pt
+
+    def _paint_pr_target(self, p):
+        seg_id, sha = self.hover_target
+        seg = self.g.segments[seg_id]
+        color = self.colors.get(seg_id, QColor(MAIN_COLOR))
+        t = time.time() - self.hover_t0
+        # a bright pulse running along the branch's lane, from its first commit to its tip
+        pts = [pt for pt in (self._sha_pt(s) for s in seg.commits) if pt is not None]
+        seen, line = set(), []
+        for pt in pts:
+            k = (round(pt.x()), round(pt.y()))
+            if k not in seen:
+                seen.add(k)
+                line.append(pt)
+        if len(line) > 1:
+            path = QPainterPath(line[0])
+            for pt in line[1:]:
+                path.lineTo(pt)
+            glow = QPen(qc(color.lighter(140), 0.35), 7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            p.setPen(glow)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+            k = (t % 1.4) / 1.4
+            head = path.pointAtPercent(k)
+            g = QRadialGradient(head, 14)
+            g.setColorAt(0, QColor(255, 255, 255, 230))
+            g.setColorAt(0.35, qc(color.lighter(150), 0.8))
+            g.setColorAt(1, qc(color, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(g)
+            p.drawEllipse(head, 14, 14)
+        # nodes of the branch light up, the commit the comment is about ripples
+        for pt in line:
+            p.setPen(QPen(QColor(255, 255, 255, 170), 1.6))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(pt, R + 2.5, R + 2.5)
+        pt = self._sha_pt(sha)
+        if pt is not None:
+            for off in (0.0, 0.5):
+                k = ((t / 1.2 + off) % 1.0)
+                p.setPen(QPen(qc(color.lighter(130), 1 - k), 2.2))
+                p.drawEllipse(pt, R + 4 + 16 * k, R + 4 + 16 * k)
+            p.setPen(QPen(QColor(255, 255, 255, 240), 2.2))
+            p.drawEllipse(pt, R + 4, R + 4)
+
     def _activity_rows(self, hit):
         kind = hit[0]
         if kind == "act":
@@ -2250,6 +2328,8 @@ class Widget(QWidget):
                 p.setPen(QPen(QColor(255, 255, 255, 200), 1.4))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawRoundedRect(self.hover[3].adjusted(-2, -2, 2, 2), 11, 11)
+            if self.hover_target:
+                self._paint_pr_target(p)
             # pulses for brand-new branches
             now = time.time()
             for sha, t0 in self.pulses.items():
@@ -2506,6 +2586,13 @@ class Widget(QWidget):
             return
         self.hover = hit
         focus = hit[-1] if hit and hit[0] in ("commit", "pill", "label") else None
+        self.hover_target = None
+        if hit and hit[0] in ("act", "actpr") and self.g:
+            self.hover_target = self._pr_target(hit[1])
+            if self.hover_target:
+                focus = self.hover_target[0]
+                self.hover_t0 = time.time()
+                self.pulse_timer.start()
         if focus != self.focus_seg:
             self.focus_seg = focus
             self.layer_dirty = True
@@ -2750,7 +2837,7 @@ class Widget(QWidget):
     def _pulse_tick(self):
         now = time.time()
         self.pulses = {s: t for s, t in self.pulses.items() if now - t < 8}
-        if not self.pulses:
+        if not self.pulses and not self.hover_target:
             self.pulse_timer.stop()
         self.update()
 
